@@ -19,10 +19,13 @@ const uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 volatile uint32_t flightCoreWorkPercent = 0;
 
 namespace Flight {
-    constexpr int MaxThrottle = 1600;
+    constexpr int MaxThrottle = 1400;   // 油門上限 (1300 左右可懸停)；地面站與電腦端也各有同一個上限
     constexpr int SafeThrottle = 1400;
     constexpr float MaxTilt = 15.0f;
     constexpr float MaxYawRate = 30.0f;
+    // Yaw 混控方向 (順序 FL, FR, BL, BR)：同一條對角線上的兩顆馬達轉向相同。
+    // 若實機機頭往錯的方向轉 (越修越偏)，把四個正負號整組反過來。
+    constexpr int YawMix[4] = {+1, -1, -1, +1};
 }
 
 
@@ -323,6 +326,7 @@ void FlightTask(void *pvParameters) {
             pid_roll.reset(); output_roll = 0;
             pid_pitch.reset(); output_pitch = 0;
             pid_yaw.reset(); output_yaw = 0;
+            yaw = 0;   // 未解鎖或怠速時把航向歸零，起飛後以當下機頭為目標，避免開機後陀螺儀漂移造成起飛瞬間猛轉
             pid_rate_roll.reset(); output_rate_roll = 0;
             pid_rate_pitch.reset(); output_rate_pitch = 0;
         } else {
@@ -349,10 +353,10 @@ void FlightTask(void *pvParameters) {
 
         // 相對 1000us 的部分乘上補償倍率，再限幅 (SafeThrottle 上限不變)
         auto mix = [&](double v) { return constrain((int) (1000 + (v - 1000) * battScale), 1000, Flight::SafeThrottle); };
-        int fl = mix(throttle + output_rate_roll - output_rate_pitch);
-        int fr = mix(throttle - output_rate_roll - output_rate_pitch);
-        int bl = mix(throttle + output_rate_roll + output_rate_pitch);
-        int br = mix(throttle - output_rate_roll + output_rate_pitch);
+        int fl = mix(throttle + output_rate_roll - output_rate_pitch + Flight::YawMix[0] * output_yaw);
+        int fr = mix(throttle - output_rate_roll - output_rate_pitch + Flight::YawMix[1] * output_yaw);
+        int bl = mix(throttle + output_rate_roll + output_rate_pitch + Flight::YawMix[2] * output_yaw);
+        int br = mix(throttle - output_rate_roll + output_rate_pitch + Flight::YawMix[3] * output_yaw);
 
         if (motorArmed) {
             LogSample &ls = logBuf[logCount % LOG_SAMPLES];
