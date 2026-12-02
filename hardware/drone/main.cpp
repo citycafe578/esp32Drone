@@ -34,6 +34,26 @@ namespace Flight {
 // 電池電壓：ADC 腳位 (設 -1 停用)，電阻分壓倍數 = (R1+R2)/R2。
 #define BATTERY_ADC_PIN -1
 #define BATTERY_DIVIDER 2.0f
+// 電壓補償：解鎖當下的電壓當基準，電壓下降時把馬達指令 (相對 1000us 的部分) 等比放大，
+// 讓同一組 PID 在滿電與快沒電時手感接近。放大倍率上限如下；沒接電池腳位就不啟用。
+#define BATTERY_COMP_MAX 1.25f
+volatile uint16_t batteryMv = 0;      // 濾波後的電池電壓 (mV)，0 = 未量測
+float batteryRefMv = 0;               // 解鎖當下的基準電壓
+volatile float battScale = 1.0f;      // 目前的補償倍率 (>= 1)
+
+// ── 板上高速記錄：解鎖後以 200 Hz 記錄最近約 10 秒，落地後從序列埠輸入 d 傾印成 CSV ──
+struct LogSample {
+    uint32_t t_ms;
+    int16_t roll_cd, pitch_cd;            // 角度 (百分之一度，roll 已扣掉 90)
+    int16_t gyro_roll_d10, gyro_pitch_d10;// 實際角速度 (0.1 度/秒)
+    int16_t sp_roll_d10, sp_pitch_d10;    // 內環目標角速度
+    int16_t out_roll_d10, out_pitch_d10;  // 內環輸出 (us x10)
+    uint16_t throttle, battery_mv;
+};
+constexpr int LOG_SAMPLES = 2048;
+static LogSample logBuf[LOG_SAMPLES];
+static volatile uint32_t logCount = 0;
+static volatile bool logDumping = false;  // 傾印時暫停 [System] 狀態輸出，避免插進 CSV   // 累計筆數；超過 LOG_SAMPLES 就覆蓋最舊的
 
 TinyGPSPlus gps;
 HardwareSerial gpsSerial(1);
@@ -291,6 +311,13 @@ void FlightTask(void *pvParameters) {
 
         throttle = constrain(throttle, 1000, Flight::SafeThrottle);
 
+        // 電壓補償基準：解鎖瞬間記下電壓並開始新的記錄
+        static bool wasArmed = false;
+        if (motorArmed && !wasArmed) { batteryRefMv = batteryMv; logCount = 0; }
+        wasArmed = motorArmed;
+        if (batteryRefMv > 0 && batteryMv > 0) battScale = constrain(batteryRefMv / (float) batteryMv, 1.0f, BATTERY_COMP_MAX);
+        else battScale = 1.0f;
+
         if (throttle < 1050 || !motorArmed) {
             // FixedPID 重置
             pid_roll.reset(); output_roll = 0;
@@ -320,10 +347,28 @@ void FlightTask(void *pvParameters) {
             output_rate_pitch = runPid(pid_rate_pitch, setpoint_rate_pitch, input_rate_pitch, dt_us);
         }
 
-        int fl = constrain(throttle + output_rate_roll - output_rate_pitch, 1000, Flight::SafeThrottle);
-        int fr = constrain(throttle - output_rate_roll - output_rate_pitch, 1000, Flight::SafeThrottle);
-        int bl = constrain(throttle + output_rate_roll + output_rate_pitch, 1000, Flight::SafeThrottle);
-        int br = constrain(throttle - output_rate_roll + output_rate_pitch, 1000, Flight::SafeThrottle);
+        // 相對 1000us 的部分乘上補償倍率，再限幅 (SafeThrottle 上限不變)
+        auto mix = [&](double v) { return constrain((int) (1000 + (v - 1000) * battScale), 1000, Flight::SafeThrottle); };
+        int fl = mix(throttle + output_rate_roll - output_rate_pitch);
+        int fr = mix(throttle - output_rate_roll - output_rate_pitch);
+        int bl = mix(throttle + output_rate_roll + output_rate_pitch);
+        int br = mix(throttle - output_rate_roll + output_rate_pitch);
+
+        if (motorArmed) {
+            LogSample &ls = logBuf[logCount % LOG_SAMPLES];
+            ls.t_ms = millis();
+            ls.roll_cd = (int16_t) ((roll - 90.0f) * 100.0f);
+            ls.pitch_cd = (int16_t) (pitch * 100.0f);
+            ls.gyro_roll_d10 = (int16_t) constrain(gyro_roll_rate * 10.0f, -32000, 32000);
+            ls.gyro_pitch_d10 = (int16_t) constrain(gyro_pitch_rate * 10.0f, -32000, 32000);
+            ls.sp_roll_d10 = (int16_t) constrain(setpoint_rate_roll * 10.0, -32000, 32000);
+            ls.sp_pitch_d10 = (int16_t) constrain(setpoint_rate_pitch * 10.0, -32000, 32000);
+            ls.out_roll_d10 = (int16_t) constrain(output_rate_roll * 10.0, -32000, 32000);
+            ls.out_pitch_d10 = (int16_t) constrain(output_rate_pitch * 10.0, -32000, 32000);
+            ls.throttle = (uint16_t) throttle;
+            ls.battery_mv = batteryMv;
+            logCount = logCount + 1;
+        }
 
         if (motorArmed) { writeMotorUS(0, fl); writeMotorUS(1, fr); writeMotorUS(2, bl); writeMotorUS(3, br); } 
         else { writeMotorUS(0, 1000); writeMotorUS(1, 1000); writeMotorUS(2, 1000); writeMotorUS(3, 1000); }
@@ -363,6 +408,11 @@ void TelemetryTask(void *pvParameters) {
     while (true) {
         while (GPS_RX_PIN >= 0 && gpsSerial.available()) gps.encode(gpsSerial.read());
 
+        if (BATTERY_ADC_PIN >= 0) {   // 慢速濾波 (約 1 秒)，避免油門瞬間的電壓突降讓補償抖動
+            float mv = analogReadMilliVolts(BATTERY_ADC_PIN) * BATTERY_DIVIDER;
+            batteryMv = (batteryMv == 0) ? (uint16_t) mv : (uint16_t) (batteryMv * 0.98f + mv * 0.02f);
+        }
+
         if (pidReportReq) {
             pidReportReq = false;
             for (int k = 0; k < 5; k++) {
@@ -393,7 +443,7 @@ void TelemetryTask(void *pvParameters) {
                     if (gps.speed.isValid()) pk.speed_cms = (uint16_t) constrain(gps.speed.mps() * 100.0, 0, 65000);
                 }
             }
-            if (BATTERY_ADC_PIN >= 0) pk.battery_mv = (uint16_t) (analogReadMilliVolts(BATTERY_ADC_PIN) * BATTERY_DIVIDER);
+            pk.battery_mv = batteryMv;
             esp_now_send(broadcastAddress, (uint8_t *) &pk, sizeof(pk));
         }
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -402,6 +452,7 @@ void TelemetryTask(void *pvParameters) {
 
 void SystemMonitorTask(void *pvParameters) {
     while (true) {
+        if (logDumping) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
         Serial.printf(
             "\n[System] HEAP free=%u min=%u | PSRAM free=%u total=%u | Core work=%u%%\n",
             ESP.getFreeHeap(),
@@ -469,4 +520,25 @@ void setup() {
     xTaskCreate(SystemMonitorTask, "SystemMonitor", 4096, NULL, 1, &systemMonitorTaskHandle);
 }
 
-void loop() { vTaskDelete(NULL); }
+// 落地後在序列埠輸入 d：傾印最近一次飛行的記錄 (CSV)，貼到試算表或分析腳本即可。
+// 只在未解鎖時傾印，避免拖慢飛控。
+static void dumpLog() {
+    if (motorArmed) { Serial.println("[LOG] armed, refuse to dump"); return; }
+    logDumping = true;
+    uint32_t n = logCount, count = n < LOG_SAMPLES ? n : LOG_SAMPLES, first = n - count;
+    Serial.printf("[LOG] %u samples\n", (unsigned) count);
+    Serial.println("t_ms,roll_cd,pitch_cd,gyro_roll_d10,gyro_pitch_d10,sp_roll_d10,sp_pitch_d10,out_roll_d10,out_pitch_d10,throttle,battery_mv");
+    for (uint32_t i = 0; i < count; i++) {
+        const LogSample &l = logBuf[(first + i) % LOG_SAMPLES];
+        Serial.printf("%u,%d,%d,%d,%d,%d,%d,%d,%d,%u,%u\n", (unsigned) l.t_ms, l.roll_cd, l.pitch_cd,
+                      l.gyro_roll_d10, l.gyro_pitch_d10, l.sp_roll_d10, l.sp_pitch_d10,
+                      l.out_roll_d10, l.out_pitch_d10, l.throttle, l.battery_mv);
+    }
+    Serial.println("[LOG] end");
+    logDumping = false;
+}
+
+void loop() {
+    if (Serial.available() && Serial.read() == 'd') dumpLog();
+    delay(20);
+}
