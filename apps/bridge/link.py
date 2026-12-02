@@ -69,6 +69,10 @@ class BaseLink:
                 'roll': v['roll'], 'pitch': v['pitch'], 'battery': v['battery'],
                 'drone_calibrating': v['drone_calibrating'],
                 'mpu_calibrated': v['mpu_calibrated'],
+                'battery_low': v.get('battery_low', False),
+                'battery_critical': v.get('battery_critical', False),
+                'arm_refused': v.get('arm_refused', 0),
+                'link_quality': v.get('link_quality'),
             })
         return st
 

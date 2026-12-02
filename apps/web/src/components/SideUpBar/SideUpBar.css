@@ -138,7 +138,7 @@
   background: #ffb020; color: #1b1b1b; font-weight: 700;
   display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
-.wp-coord { flex: 1; font-family: ui-monospace, monospace; color: var(--text-1); }
+.wp-coord { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, monospace; color: var(--text-1); }
 .wp-coord small { color: var(--text-2); margin-left: 6px; }
 .wp-remove {
   background: transparent; border-color: transparent; color: var(--text-2);

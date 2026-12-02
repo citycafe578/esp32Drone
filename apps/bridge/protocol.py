@@ -12,7 +12,7 @@
 
 【下行：地面站 -> 電腦】 (文字，每行一筆，serial 與 wifi 相同)
   GEO,<geohash>,<heading>,<alt m>,<speed m/s>,<battery V>,<sats>   位置 (見下方 parse_telemetry)
-  STATUS,<地面站已解鎖>,<距上次收到飛機 ms>,<飛機已解鎖>,<roll>,<pitch>,<電池 V>
+  STATUS,<地面站已解鎖>,<距上次收到飛機 ms>,<飛機已解鎖>,<roll>,<pitch>,<電池 V>[,<飛機旗標>[,<訊號品質 %>]]
   PID,<axis>,<p>,<i>,<d>                                           回應 GET_PID
 """
 
@@ -30,6 +30,14 @@ NEUTRAL = 1500
 THROTTLE_MIN = 1000
 RC_MIN, RC_MAX = 1000, 2000
 ARM_MAX_THROTTLE = 1050  # 解鎖前油門必須在最低點
+
+# 飛機端解鎖前檢查沒通過時回報的原因 (STATUS 旗標 bit5~7)
+ARM_REFUSE_REASONS = {
+    1: 'MPU 尚未校正',
+    2: 'MPU 校正中',
+    3: '電池電壓過低',
+    4: '機身沒有放平',
+}
 
 
 def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
@@ -113,17 +121,20 @@ def pack_get_pid_frame() -> bytes:
 
 
 def parse_status(line: str) -> Optional[dict[str, Any]]:
-    """STATUS,<g_armed>,<age_ms>,<d_armed>,<roll>,<pitch>,<battery V>[,<drone flags>]
+    """STATUS,<g_armed>,<age_ms>,<d_armed>,<roll>,<pitch>,<battery V>[,<drone flags>[,<link %>]]
 
-    drone flags (飛機回傳的旗標)：bit0 已解鎖, bit1 MPU 校正中, bit2 MPU 已校正。
+    drone flags (飛機回傳的旗標)：bit0 已解鎖, bit1 MPU 校正中, bit2 MPU 已校正,
+    bit3 電池低電量, bit4 電池嚴重不足, bit5~7 最近一次拒絕解鎖的原因 (見 ARM_REFUSE_REASONS)。
+    link % 是地面站估的訊號品質 (最近 2 秒收到的遙測封包比例)，-1 = 還沒收過。
     """
     parts = line.strip().split(',')
-    if len(parts) not in (7, 8) or parts[0] != 'STATUS':
+    if len(parts) not in (7, 8, 9) or parts[0] != 'STATUS':
         return None
     try:
         g_armed, age, d_armed = int(parts[1]), int(parts[2]), int(parts[3])
         roll, pitch, bat = float(parts[4]), float(parts[5]), float(parts[6])
-        flags = int(parts[7]) if len(parts) == 8 else 0
+        flags = int(parts[7]) if len(parts) >= 8 else 0
+        quality = int(parts[8]) if len(parts) == 9 else -1
     except ValueError:
         return None
     alive = age >= 0
@@ -134,6 +145,10 @@ def parse_status(line: str) -> Optional[dict[str, Any]]:
         'roll': roll, 'pitch': pitch, 'battery': bat,
         'drone_calibrating': alive and bool(flags & 2),
         'mpu_calibrated': (bool(flags & 4) if alive else None),
+        'battery_low': alive and bool(flags & 8),
+        'battery_critical': alive and bool(flags & 16),
+        'arm_refused': ((flags >> 5) & 7) if alive else 0,
+        'link_quality': quality if alive and quality >= 0 else None,
     }
 
 

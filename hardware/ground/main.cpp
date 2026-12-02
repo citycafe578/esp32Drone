@@ -7,6 +7,7 @@
 #include "esp_wifi.h"
 #include "web.h"
 #include "serial_link.h"
+#include "link_auth.h"
 
 const char *ssid = "Drone_GCS_Relay";
 const char *password = "abalaba123";
@@ -78,7 +79,8 @@ volatile float droneRoll = 0, dronePitch = 0, droneBattery = 0;
 volatile bool telemPending = false;
 ESPNowTelemetryPacket pendingTelem;
 
-volatile uint8_t droneFlags = 0;            // bit0 解鎖, bit1 MPU 校正中, bit2 MPU 已校正
+volatile uint8_t droneFlags = 0;            // bit0 解鎖, bit1 MPU 校正中, bit2 MPU 已校正, bit3 電池低, bit4 電池嚴重不足, bit5~7 拒絕解鎖原因
+volatile uint16_t telemCount = 0;           // 收到的遙測封包數 (用來估訊號品質)
 
 // 飛機回報的 PID：回呼寫入快取，同時放進佇列由 loop() 轉給電腦
 struct PidReport { char axis[17]; float p, i, d; };
@@ -97,6 +99,20 @@ unsigned long lastStatusMs = 0;
 // MAC (暫時是廣播)
 uint8_t droneAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; 
 esp_now_peer_info_t peerInfo = {};
+
+// 送往飛機的封包一律加上計數器與標籤 (hardware/common/link_auth.h)；飛機會丟掉沒有或標籤不對的封包
+uint32_t txCounter = 0;
+SemaphoreHandle_t txMutex = nullptr;   // 讓「取得計數器 + 送出」不被另一個任務插隊，飛機才不會看到亂序而丟包
+esp_err_t sendToDrone(const void *body, size_t len){
+    uint8_t buf[64];
+    if (len + linkauth::kTrailer > sizeof(buf)) return ESP_ERR_INVALID_SIZE;
+    memcpy(buf, body, len);
+    if (txMutex) xSemaphoreTake(txMutex, portMAX_DELAY);
+    size_t n = linkauth::seal(buf, len, ++txCounter);
+    esp_err_t r = esp_now_send(droneAddress, buf, n);
+    if (txMutex) xSemaphoreGive(txMutex);
+    return r;
+}
 
 
 void save_PID_config(){
@@ -135,7 +151,7 @@ void sendCommandToDrone(int16_t cmdCode){
     packet.pitch = 1500;
     packet.yaw = 1500;
     packet.cmd = cmdCode;
-    esp_now_send(droneAddress, (uint8_t *) &packet, sizeof(packet));
+    sendToDrone(&packet, sizeof(packet));
 }
 
 
@@ -162,7 +178,7 @@ bool applyTune(const char *axis, float p, float i, float d){
     memset(pk.axis, 0, sizeof(pk.axis));
     strncpy(pk.axis, axis, sizeof(pk.axis) - 1);
     pk.p = p; pk.i = i; pk.d = d;
-    esp_now_send(droneAddress, (uint8_t *) &pk, sizeof(pk));
+    sendToDrone(&pk, sizeof(pk));
     return true;
 }
 
@@ -202,6 +218,7 @@ void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len){
     droneArmed = (t.flags & 1) ? 1 : 0;
     droneFlags = t.flags;
     lastDroneRxMs = millis();
+    telemCount++;
     telemPending = true;
 }
 
@@ -225,10 +242,19 @@ void forwardTelemetry(const ESPNowTelemetryPacket &t){
 }
 
 // 每 0.5 秒回報給電腦：地面站解鎖、飛機最後回應幾 ms 前、飛機解鎖、roll、pitch、電池、飛機旗標
+// 第 9 欄是訊號品質 (%)：最近 2 秒收到的遙測封包數 / 預期的 10 個 (飛機每 0.2 秒送一包)；沒收過為 -1
 void sendStatus(){
+    static uint16_t buckets[4] = {0, 0, 0, 0}, lastCount = 0;
+    static uint8_t bi = 0;
+    uint16_t now = telemCount;
+    buckets[bi] = (uint16_t) (now - lastCount);
+    lastCount = now;
+    bi = (bi + 1) % 4;
+    int quality = min(100, (buckets[0] + buckets[1] + buckets[2] + buckets[3]) * 10);
     long age = lastDroneRxMs ? (long) (millis() - lastDroneRxMs) : -1;
-    char line[96];
-    snprintf(line, sizeof(line), "STATUS,%d,%ld,%d,%.1f,%.1f,%.2f,%u", motorArmed ? 1 : 0, age, (int) droneArmed, droneRoll, dronePitch, droneBattery, (unsigned) droneFlags);
+    if (age < 0) quality = -1;
+    char line[112];
+    snprintf(line, sizeof(line), "STATUS,%d,%ld,%d,%.1f,%.1f,%.2f,%u,%d", motorArmed ? 1 : 0, age, (int) droneArmed, droneRoll, dronePitch, droneBattery, (unsigned) droneFlags, quality);
     emitLine(line);
 }
 
@@ -243,7 +269,7 @@ void emitPidLine(int k){
 void requestDronePid(){
     pidReceivedMask = 0;
     ESPNowRequestPacket rq;
-    esp_now_send(droneAddress, (uint8_t *) &rq, sizeof(rq));
+    sendToDrone(&rq, sizeof(rq));
 }
 
 // 電腦 -> 地面站 的序列幀
@@ -268,7 +294,7 @@ void handleSerialFrame(const gcs::Frame &f){
             pk.pitch = constrain((int) c.pitch, 1000, 2000);
             pk.yaw = constrain((int) c.yaw, 1000, 2000);
             pk.cmd = 0;
-            esp_now_send(droneAddress, (uint8_t *) &pk, sizeof(pk));
+            sendToDrone(&pk, sizeof(pk));
         }
     } else if (f.type == gcs::kTune){
         gcs::TuneCmd t;
@@ -300,11 +326,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
             outPacket.yaw = constrain(raw_yaw, 1000, 2000);
             outPacket.cmd = 0; // 正常飛行
             
-            esp_err_t result = esp_now_send(
-                droneAddress,
-                (uint8_t *)&outPacket,
-                sizeof(outPacket)
-            );
+            esp_err_t result = sendToDrone(&outPacket, sizeof(outPacket));
             (void) result;
         }
     } 
@@ -355,6 +377,8 @@ void setup(){
     }
     
     esp_now_register_recv_cb(onEspNowRecv);
+    txMutex = xSemaphoreCreateMutex();
+    txCounter = esp_random();   // 每次開機從隨機值開始；飛機久沒收到封包時會重新同步
 
     // 註冊對接飛機
     memset(&peerInfo, 0, sizeof(peerInfo));
@@ -453,7 +477,7 @@ void setup(){
         else if (axis == "rate_roll") { tunePacket.p = rate_rollPID.p; tunePacket.i = rate_rollPID.i; tunePacket.d = rate_rollPID.d; }
         else if (axis == "rate_pitch") { tunePacket.p = rate_pitchPID.p; tunePacket.i = rate_pitchPID.i; tunePacket.d = rate_pitchPID.d; }
         
-        esp_now_send(droneAddress, (uint8_t *) &tunePacket, sizeof(tunePacket));
+        sendToDrone(&tunePacket, sizeof(tunePacket));
         Serial.printf("Sent Tune Packet: %s P:%.2f I:%.2f D:%.2f\n", tunePacket.axis, tunePacket.p, tunePacket.i, tunePacket.d);
 
         server.send(200, "text/plain", "OK");
@@ -488,6 +512,13 @@ void loop() {
     if (pidWaitDeadline && (long) (millis() - pidWaitDeadline) >= 0){
         pidWaitDeadline = 0;
         for (int k = 0; k < 5; k++) if (!(pidReceivedMask & (1 << k))) emitPidLine(k);
+    }
+    // 保活封包：沒解鎖時每 100 ms 送一包「一般控制、無指令」，讓飛機的連線認證階段維持有效
+    // (飛機久沒聽到封包會重新同步，而且只肯用這種封包重新同步，所以解鎖、校正、調參都要靠它先接上線)
+    static unsigned long lastKeepaliveMs = 0;
+    if (!motorArmed && millis() - lastKeepaliveMs >= 100){
+        lastKeepaliveMs = millis();
+        sendCommandToDrone(0);
     }
     if (millis() - lastStatusMs >= 500){
         lastStatusMs = millis();

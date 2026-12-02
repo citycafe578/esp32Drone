@@ -94,3 +94,37 @@ def test_failed_arm_does_not_arm():
     cs, _ = make(link)
     cs.update({'throttle': 1000, 'start_up': 1})
     assert not cs.armed
+
+
+def _armed_session(link):
+    cs, ev = make(link)
+    cs.update({'throttle': 1000, 'start_up': 1})
+    assert cs.armed
+    cs._armed_at = time.monotonic() - 5.0     # 解鎖已經超過 2 秒
+    return cs, ev
+
+
+def test_drone_refusal_disarms_with_reason():
+    link = FakeLink()
+    cs, ev = _armed_session(link)
+    cs._check_drone_health(time.monotonic(), {'drone_rx_age_ms': 200, 'drone_armed': False, 'arm_refused': 4})
+    assert not cs.armed and link.kills >= 1
+    assert any('機身沒有放平' in m for m in alerts(ev))
+
+
+def test_no_disarm_while_drone_report_is_stale_or_unknown():
+    link = FakeLink()
+    cs, _ = _armed_session(link)
+    cs._check_drone_health(time.monotonic(), {'drone_rx_age_ms': None, 'drone_armed': None})
+    cs._check_drone_health(time.monotonic(), {'drone_rx_age_ms': 9000, 'drone_armed': False})
+    assert cs.armed
+
+
+def test_battery_alerts_are_rate_limited():
+    link = FakeLink()
+    cs, ev = _armed_session(link)
+    st = {'drone_rx_age_ms': 100, 'drone_armed': True, 'battery_critical': True}
+    now = time.monotonic()
+    cs._check_drone_health(now, st)
+    cs._check_drone_health(now + 1, st)
+    assert sum('嚴重不足' in m for m in alerts(ev)) == 1

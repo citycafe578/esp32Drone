@@ -54,3 +54,18 @@ def test_parse_lat_lng_without_geohash():
 def test_parse_rejects_garbage():
     for bad in ['', 'hello world', 'GEO,ailo', '{not json', '{"heading": 3}', None, 42]:
         assert protocol.parse_telemetry(bad) is None
+
+
+def test_parse_status_flags_and_link_quality():
+    # flags: bit0 解鎖, bit2 已校正, bit3 電池低, bit4 嚴重不足, bit5~7 拒絕解鎖原因
+    flags = 1 | 4 | 8 | 16 | (3 << 5)
+    s = protocol.parse_status(f'STATUS,1,100,1,0,0,7.4,{flags},87')
+    assert s['battery_low'] and s['battery_critical'] and s['arm_refused'] == 3
+    assert s['mpu_calibrated'] is True and s['link_quality'] == 87
+    # 舊版 (7 / 8 欄) 仍然可解析
+    old = protocol.parse_status('STATUS,0,100,0,0,0,7.4,4')
+    assert old['link_quality'] is None and old['arm_refused'] == 0 and not old['battery_low']
+    # 沒收過飛機 (age -1)：旗標與品質都不可信
+    gone = protocol.parse_status('STATUS,0,-1,-1,0,0,0,255,-1')
+    assert gone['link_quality'] is None and gone['arm_refused'] == 0 and not gone['battery_critical']
+    assert protocol.parse_status('STATUS,0,1,1,0,0,0,0,1,2') is None

@@ -32,6 +32,12 @@ export interface LinkStatus {
   battery?: number
   drone_calibrating?: boolean
   mpu_calibrated?: boolean | null
+  battery_low?: boolean
+  battery_critical?: boolean
+  /** 飛機最近一次拒絕解鎖的原因：0 無, 1 MPU 未校正, 2 校正中, 3 電池過低, 4 機身沒放平 */
+  arm_refused?: number
+  /** 訊號品質 %：最近 2 秒收到的遙測封包比例 */
+  link_quality?: number | null
 }
 
 export interface ControlState {

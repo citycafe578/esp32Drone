@@ -2,6 +2,7 @@
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include "FixedPID.h"
+#include "link_auth.h"
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -43,6 +44,25 @@ namespace Flight {
 volatile uint16_t batteryMv = 0;      // 濾波後的電池電壓 (mV)，0 = 未量測
 float batteryRefMv = 0;               // 解鎖當下的基準電壓
 volatile float battScale = 1.0f;      // 目前的補償倍率 (>= 1)
+
+// 電池保護：設定電池串數 (0 = 停用)。每顆電芯電壓低於門檻就在遙測旗標回報 (電腦端會警告)，
+// 並且電壓過低時拒絕解鎖。門檻是飛行中濾波後的電壓，已含負載壓降，請依你的電池調整。
+#define BATTERY_CELLS 0
+#define BATTERY_LOW_CELL_MV 3400       // 低電量警告
+#define BATTERY_CRIT_CELL_MV 3200      // 嚴重不足：請立刻降落
+#define BATTERY_ARM_MIN_CELL_MV 3700   // 解鎖時 (無負載) 至少要有的電壓
+volatile uint8_t battLevel = 0;        // 0 正常, 1 低電量, 2 嚴重不足
+
+// 解鎖前檢查：任何一項不通過就拒絕解鎖，原因由遙測旗標 bit5~7 回報給電腦 (持續 5 秒)。
+// 1 MPU 尚未校正　2 校正中　3 電池電壓過低　4 機身沒放平 (傾角超過下面的限制)
+#define PREARM_REQUIRE_MPU_CAL 1
+#define PREARM_MAX_TILT_DEG 15.0f
+volatile uint8_t armRefuse = 0;
+volatile uint32_t armRefuseAt = 0;
+
+// 連線認證 (共用金鑰 + 防重放，見 hardware/common/link_auth.h)
+linkauth::ReplayGuard replay;
+volatile uint32_t authRejected = 0;
 
 // ── 板上高速記錄：解鎖後以 200 Hz 記錄最近約 10 秒，落地後從序列埠輸入 d 傾印成 CSV ──
 struct LogSample {
@@ -222,8 +242,20 @@ void init_mpu(){
 // ==========================================
 // ESP-NOW 接收回呼函數
 // ==========================================
-void OnDataRecv(const uint8_t * mac, const uint8_t *incomingData, int len) {
-    if (len == 0) return;
+void OnDataRecv(const uint8_t * mac, const uint8_t *rawData, int rawLen) {
+    // 先驗證標籤與計數器：沒帶正確標籤、或是重放的舊封包，一律丟棄，也不更新失控保護計時器
+    size_t len = 0; uint32_t counter = 0;
+    if (rawLen <= 0 || !linkauth::open(rawData, (size_t) rawLen, &len, &counter) || len == 0) { authRejected++; return; }
+    const uint8_t *incomingData = rawData;
+    uint32_t nowMs = millis();
+    bool keepalive = false;
+    if (incomingData[0] == 0 && len == sizeof(ESPNowControlPacket)) {
+        ESPNowControlPacket kp; memcpy(&kp, incomingData, sizeof(kp));
+        keepalive = (kp.cmd == 0);
+    }
+    // 久沒聽到 (開機、地面站重開機) 後只接受「一般控制、無指令」的保活封包來建立新基準；其他必須嚴格遞增
+    if (replay.silent(nowMs) ? !keepalive : !replay.fresh(counter)) { authRejected++; return; }
+    replay.accept(counter, nowMs);
     uint8_t packetType = incomingData[0];
 
     // 飛行控制
@@ -234,7 +266,17 @@ void OnDataRecv(const uint8_t * mac, const uint8_t *incomingData, int len) {
         lastRecvTime = millis(); // 更新失控保護計時器
 
         // 處理特殊指令
-        if (packet.cmd == 1) motorArmed = true;
+        if (packet.cmd == 1) {
+            uint8_t why = 0;
+            if (calibrating) why = 2;
+            else if (PREARM_REQUIRE_MPU_CAL && !mpuCalibrated) why = 1;
+#if BATTERY_CELLS > 0
+            else if (batteryMv > 0 && batteryMv / BATTERY_CELLS < BATTERY_ARM_MIN_CELL_MV) why = 3;
+#endif
+            else if (fabsf(roll - 90.0f) > PREARM_MAX_TILT_DEG || fabsf(pitch) > PREARM_MAX_TILT_DEG) why = 4;
+            if (why) { armRefuse = why; armRefuseAt = millis(); }
+            else { motorArmed = true; armRefuse = 0; }
+        }
         else if (packet.cmd == 2) { motorArmed = false; throttle = 1000; }
         else if (packet.cmd == 3) { if (!motorArmed) calibrateReq = true; }
         else if (packet.cmd == 4) { if (!motorArmed) { mpuData = {0,0,0,0,0}; save_Mpu_config(); mpuCalibrated = false; } }
@@ -415,6 +457,10 @@ void TelemetryTask(void *pvParameters) {
         if (BATTERY_ADC_PIN >= 0) {   // 慢速濾波 (約 1 秒)，避免油門瞬間的電壓突降讓補償抖動
             float mv = analogReadMilliVolts(BATTERY_ADC_PIN) * BATTERY_DIVIDER;
             batteryMv = (batteryMv == 0) ? (uint16_t) mv : (uint16_t) (batteryMv * 0.98f + mv * 0.02f);
+#if BATTERY_CELLS > 0
+            uint32_t perCell = batteryMv / BATTERY_CELLS;
+            battLevel = perCell < BATTERY_CRIT_CELL_MV ? 2 : (perCell < BATTERY_LOW_CELL_MV ? 1 : 0);
+#endif
         }
 
         if (pidReportReq) {
@@ -437,7 +483,9 @@ void TelemetryTask(void *pvParameters) {
             pk.type = 2;
             pk.roll_cd = (int16_t) ((roll - 90.0f) * 100.0f);   // 水平時 roll 約為 90，這裡扣掉
             pk.pitch_cd = (int16_t) (pitch * 100.0f);
-            pk.flags = (motorArmed ? 1 : 0) | (calibrating ? 2 : 0) | (mpuCalibrated ? 4 : 0);
+            pk.flags = (motorArmed ? 1 : 0) | (calibrating ? 2 : 0) | (mpuCalibrated ? 4 : 0)
+                     | (battLevel >= 1 ? 8 : 0) | (battLevel >= 2 ? 16 : 0)
+                     | ((millis() - armRefuseAt < 5000 ? armRefuse : 0) << 5);
             if (GPS_RX_PIN >= 0) {
                 pk.sats = gps.satellites.isValid() ? (uint8_t) gps.satellites.value() : 0;
                 if (gps.location.isValid() && gps.location.age() < 2000) {
@@ -466,6 +514,7 @@ void SystemMonitorTask(void *pvParameters) {
             flightCoreWorkPercent);
         Serial.printf("[Task] FlightTask      stack_left=%u bytes\n",
                       uxTaskGetStackHighWaterMark(flightTaskHandle) * sizeof(StackType_t));
+        Serial.printf("[Link] auth_rejected=%u\n", (unsigned) authRejected);
         Serial.printf("[Task] SystemMonitor   stack_left=%u bytes\n",
                       uxTaskGetStackHighWaterMark(systemMonitorTaskHandle) * sizeof(StackType_t));
         vTaskDelay(pdMS_TO_TICKS(1000));

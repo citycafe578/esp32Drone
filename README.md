@@ -16,7 +16,7 @@ ESP32 無人機的地面控制站 (GCS)：用搖桿在電腦上操控、看即�
 │  ├─ web/        React + Vite + TypeScript 前端 (儀表板、地圖、設定)
 │  └─ bridge/     Python 橋接程式 (Flask + Socket.IO)：控制、遙測、相機、設定、飛行紀錄
 │     └─ tests/   pytest 單元測試
-├─ hardware/      PlatformIO 韌體 (drone / ground)
+├─ hardware/      PlatformIO 韌體 (drone / ground)，common/ 放兩邊共用的連線認證與金鑰
 ├─ data/          執行期資料：settings.json、flights/ (不進版本控制)
 ├─ docs/          架構與協定文件
 └─ package.json   npm workspace 根目錄 (統一的開發指令)
@@ -43,6 +43,13 @@ npm run dev:sim             # 同上，並啟動 GPS 模擬器 (沒有實機也�
 
 > 解鎖流程：油門必須在最低點，按下「Start Up」才會解鎖；按「Emergency Stop」立即鎖定；
 > 控制訊號中斷超過 0.5 秒會自動鎖定。
+
+## 第一次飛行前
+
+* **換掉連線金鑰**：`hardware/common/link_key.h` 是預設的隨機金鑰，換成你自己的 16 bytes，兩支韌體都要重新燒錄 (見 docs/telemetry-protocol.md「連線認證」)。
+* **設定電池串數**：`hardware/drone/main.cpp` 的 `BATTERY_CELLS` 與 `BATTERY_ADC_PIN` (0 / -1 = 停用電壓補償與電池保護)。
+* **解鎖前檢查**：MPU 要先校正、機身放平、電池電壓夠，否則飛機會拒絕解鎖並回報原因；GPS 不是必要條件。
+* **板上記錄**：落地後在飛機的 USB 序列埠輸入 `d`，傾印最近一次飛行的 CSV。
 
 ## GPS / 地圖
 

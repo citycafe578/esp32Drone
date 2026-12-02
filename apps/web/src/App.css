@@ -148,6 +148,11 @@ button.setting-card img {
   opacity: 0.75;
 }
 
+[data-theme="light"] button.setting-card img {
+  filter: none;
+  opacity: 0.85;
+}
+
 button.setting-card h3 {
   font-size: 0.8rem;
   color: var(--text-2);

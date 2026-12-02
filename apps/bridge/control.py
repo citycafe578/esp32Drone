@@ -28,6 +28,7 @@ class ControlSession:
         self._prev_estop = 0
         self.armed = False
         self._armed_at = 0.0
+        self._last_batt_alert = 0.0
         self._last_report = 0.0
         self._last_reported_armed: bool | None = None
         threading.Thread(target=self._loop, daemon=True, name='control-loop').start()
@@ -92,9 +93,26 @@ class ControlSession:
             self.armed = False
             self._alert('地面站已鎖定', 'warning')
             self._report(force=True)
+        self._check_drone_health(now, link.status())
         if link.connected:
             link.send_control(st, self.armed)
         self._report()
+
+    def _check_drone_health(self, now: float, st: dict) -> None:
+        """飛機回報的狀態：拒絕解鎖 / 自己鎖定、電池電壓。"""
+        age = st.get('drone_rx_age_ms')
+        fresh = age is not None and age < 1500
+        if self.armed and fresh and now - self._armed_at > 2.0 and st.get('drone_armed') is False:
+            why = protocol.ARM_REFUSE_REASONS.get(st.get('arm_refused', 0))
+            self._disarm(f'飛機拒絕解鎖：{why}' if why else '飛機已自行鎖定 (傾角過大或失聯保護)', level='error')
+            return
+        if self.armed and fresh and now - self._last_batt_alert >= 10.0:
+            if st.get('battery_critical'):
+                self._last_batt_alert = now
+                self._alert('電池電壓嚴重不足，請立刻降落！', 'error')
+            elif st.get('battery_low'):
+                self._last_batt_alert = now
+                self._alert('電池電量偏低，請準備降落', 'warning')
 
     def _report(self, force: bool = False) -> None:
         now = time.monotonic()

@@ -90,7 +90,7 @@ const OtherSetting: FC<OtherSettingProps> = ({ theme, setTheme }) => {
     ? '— 先連上地面站'
     : age == null
       ? '○ 尚未收到飛機回報'
-      : `${droneOk ? '● 連線中' : '○ 回報逾時'} (${age} ms 前)${link?.link.battery ? ` · ${link.link.battery.toFixed(1)} V` : ''}`
+      : `${droneOk ? '● 連線中' : '○ 回報逾時'} (${age} ms 前)${link?.link.link_quality != null ? ` · 訊號 ${link.link.link_quality}%` : ''}${link?.link.battery ? ` · ${link.link.battery.toFixed(1)} V` : ''}`
 
   const wrapStyle = { height: '63vh', width: '100%', display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: '16px' } as const
 
