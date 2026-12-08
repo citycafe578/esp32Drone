@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 import protocol
@@ -27,6 +28,7 @@ class ControlSession:
         self._prev_start = 0
         self._prev_estop = 0
         self.armed = False
+        self._arm_attempt = None
         self._armed_at = 0.0
         self._last_batt_alert = 0.0
         self._last_report = 0.0
@@ -54,17 +56,39 @@ class ControlSession:
             self._alert('無法解鎖：尚未連線到地面站', 'error')
         elif st.throttle > protocol.ARM_MAX_THROTTLE:
             self._alert('無法解鎖：請先把油門拉到最低', 'error')
-        elif link.arm():
-            self.armed = True
-            self._armed_at = time.monotonic()
-            self._alert('已解鎖 (ARMED)', 'info')
-            self._report(force=True)
         else:
-            self._alert('解鎖失敗：地面站沒有回應', 'error')
+            attempt = object()
+            with self._lock:
+                if self.armed or self._arm_attempt is not None or self._state.emergency_stop:
+                    return
+                self._arm_attempt = attempt
+            self._report(force=True)
+            confirmed = False
+            try:
+                confirmed = link.arm()
+            finally:
+                with self._lock:
+                    active = self._arm_attempt is attempt
+                    armed = active and confirmed and self._links.link is link and not self._state.emergency_stop
+                    if armed:
+                        self.armed = True
+                        self._armed_at = time.monotonic()
+                    if active:
+                        self._arm_attempt = None
+            if not active:
+                return
+            if armed:
+                self._alert('飛機已確認解鎖', 'info')
+            else:
+                reason = protocol.ARM_REFUSE_REASONS.get(link.status().get('arm_refused', 0))
+                self._alert(f'飛機拒絕解鎖：{reason}' if reason else '解鎖未完成：未收到飛機確認', 'error')
+            self._report(force=True)
 
     def _disarm(self, reason: str, level: str = 'warning') -> None:
-        was_armed = self.armed
-        self.armed = False
+        with self._lock:
+            was_armed = self.armed or self._arm_attempt is not None
+            self._arm_attempt = None
+            self.armed = False
         ok = self._links.link.kill() if self._links.link.connected else False
         if was_armed or not ok:
             suffix = '' if ok else ' (⚠ 地面站沒有回應，請確認飛機已斷電)'
@@ -85,7 +109,7 @@ class ControlSession:
         with self._lock:
             fresh = (now - self._last_signal) <= STALE_AFTER_S
             st = self._state if fresh else protocol.ControlState.neutral()
-        if not fresh and self.armed:
+        if not fresh and (self.armed or self._arm_attempt is not None):
             self._disarm('控制訊號中斷', level='error')
         link = self._links.link
         # 地面站自己鎖定了 (失聯保護 / 另一個控制端按了 KILL)：同步，不要繼續以為已解鎖
@@ -95,6 +119,12 @@ class ControlSession:
             self._report(force=True)
         self._check_drone_health(now, link.status())
         if link.connected:
+            if not self.armed:
+                st = protocol.ControlState.neutral()
+            if self.armed and st.speed_mode:
+                center = protocol.NEUTRAL
+                st = replace(st, roll=center + round((st.roll - center) * 0.5),
+                             pitch=center + round((st.pitch - center) * 0.5))
             link.send_control(st, self.armed)
         self._report()
 
@@ -103,7 +133,7 @@ class ControlSession:
         age = st.get('drone_rx_age_ms')
         fresh = age is not None and age < 1500
         if self.armed and fresh and now - self._armed_at > 2.0 and st.get('drone_armed') is False:
-            why = protocol.ARM_REFUSE_REASONS.get(st.get('arm_refused', 0))
+            why = protocol.ARM_REFUSE_REASONS.get(st.get('arm_refused', 0))   # 7 = 手機的開發者模式 (不是拒絕原因，不在表內)
             self._disarm(f'飛機拒絕解鎖：{why}' if why else '飛機已自行鎖定 (傾角過大或失聯保護)', level='error')
             return
         if self.armed and fresh and now - self._last_batt_alert >= 10.0:
@@ -119,11 +149,11 @@ class ControlSession:
         if force or now - self._last_report >= 0.5 or self._last_reported_armed != self.armed:
             self._last_report = now
             self._last_reported_armed = self.armed
-            self._emit('control_state', {'armed': self.armed, 'link': self._links.status()})
+            self._emit('control_state', self.status())
 
     def _alert(self, message: str, level: str = 'info') -> None:
         print(f'[alert:{level}] {message}')
         self._emit('alert', {'level': level, 'message': message, 'ts': time.time()})
 
     def status(self) -> dict:
-        return {'armed': self.armed, 'link': self._links.status()}
+        return {'armed': self.armed, 'link': {**self._links.status(), 'arm_pending': self._arm_attempt is not None}}

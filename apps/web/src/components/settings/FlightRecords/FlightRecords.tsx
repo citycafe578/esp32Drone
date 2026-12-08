@@ -4,6 +4,7 @@ import type { FC } from 'react'
 import { api } from '../../../api'
 import { formatDistance, formatDuration } from '../../../lib/geo'
 import type { FlightDetail, FlightSummary } from '../../../types'
+import { BoardLog, parseBoardLog } from './BoardLog'
 
 /** 把經緯度軌跡投影成 SVG 折線 (等距圓柱投影，夠用於小範圍)。 */
 const Track: FC<{ flight: FlightDetail }> = ({ flight }) => {
@@ -29,13 +30,28 @@ const FlightRecords: FC = () => {
   const [flights, setFlights] = useState<FlightSummary[]>([])
   const [selected, setSelected] = useState<FlightDetail | null>(null)
   const [error, setError] = useState('')
+  const [csv, setCsv] = useState<(ReturnType<typeof parseBoardLog> & { name: string }) | null>(null)
+  const [csvError, setCsvError] = useState('')
 
   const refresh = useCallback(() => {
     api.flights().then(r => { setFlights(r.flights); setError('') }).catch(e => setError(String(e.message ?? e)))
   }, [])
   useEffect(refresh, [refresh])
 
-  const open = (id: string) => api.flight(id).then(setSelected).catch(e => setError(String(e.message ?? e)))
+  const open = (id: string) => api.flight(id).then(flight => {
+    setCsv(null)
+    setSelected(flight)
+  }).catch(e => setError(String(e.message ?? e)))
+
+  const importCsv = async (file: File) => {
+    setCsvError('')
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error('請選擇 2 MB 以內的飛控 CSV。')
+      setCsv({ name: file.name, ...parseBoardLog(await file.text()) })
+    } catch (e) {
+      setCsvError(e instanceof Error ? e.message : String(e))
+    }
+  }
 
   const remove = async (id: string) => {
     if (!window.confirm('刪除這筆飛行紀錄？')) return
@@ -56,6 +72,14 @@ const FlightRecords: FC = () => {
   return (
     <div className="fr-root">
       <div className="fr-list">
+        <label>匯入飛控 CSV
+          <input type="file" accept=".csv,text/csv,.txt" onChange={e => {
+            const file = e.currentTarget.files?.[0]
+            e.currentTarget.value = ''
+            if (file) void importCsv(file)
+          }} />
+        </label>
+        {csvError && <p className="fr-error" role="alert">{csvError}</p>}
         {error && <p className="fr-error">{error}</p>}
         {!error && flights.length === 0 && <p className="fr-empty">還沒有飛行紀錄。收到 GPS 資料後會自動錄製，10 秒沒有資料就會存檔。</p>}
         {flights.map(f => (
@@ -66,7 +90,7 @@ const FlightRecords: FC = () => {
         ))}
       </div>
       <div className="fr-detail">
-        {selected ? (
+        {csv ? <BoardLog file={csv} /> : selected ? (
           <>
             <Track flight={selected} />
             <ul>

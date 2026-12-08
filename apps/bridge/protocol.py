@@ -37,6 +37,7 @@ ARM_REFUSE_REASONS = {
     2: 'MPU 校正中',
     3: '電池電壓過低',
     4: '機身沒有放平',
+    5: 'MPU 沒有回應 (飛控沒有啟動)',
 }
 
 
@@ -87,6 +88,7 @@ def pack_wifi(st: ControlState) -> bytes:
 
 MAGIC = b'\xa5\x5a'
 FRAME_CONTROL, FRAME_TUNE, FRAME_GET_PID = 0x01, 0x02, 0x03
+FRAME_USB_HEARTBEAT = 0x04
 CMD_NONE, CMD_ARM, CMD_KILL, CMD_MPU_CALIBRATE, CMD_MPU_CLEAR = 0, 1, 2, 3, 4
 AXIS_FIELD_BYTES = 16
 
@@ -128,18 +130,22 @@ def parse_status(line: str) -> Optional[dict[str, Any]]:
     link % 是地面站估的訊號品質 (最近 2 秒收到的遙測封包比例)，-1 = 還沒收過。
     """
     parts = line.strip().split(',')
-    if len(parts) not in (7, 8, 9) or parts[0] != 'STATUS':
+    if len(parts) not in (7, 8, 9, 10) or parts[0] != 'STATUS':
         return None
     try:
         g_armed, age, d_armed = int(parts[1]), int(parts[2]), int(parts[3])
         roll, pitch, bat = float(parts[4]), float(parts[5]), float(parts[6])
         flags = int(parts[7]) if len(parts) >= 8 else 0
-        quality = int(parts[8]) if len(parts) == 9 else -1
+        quality = int(parts[8]) if len(parts) >= 9 else -1
+        pending = int(parts[9]) if len(parts) == 10 else 0
+        if pending not in (0, 1):
+            return None
     except ValueError:
         return None
     alive = age >= 0
     return {
         'ground_armed': g_armed == 1,
+        'arm_pending': pending == 1,
         'drone_rx_age_ms': None if age < 0 else age,
         'drone_armed': None if d_armed < 0 else d_armed == 1,
         'roll': roll, 'pitch': pitch, 'battery': bat,

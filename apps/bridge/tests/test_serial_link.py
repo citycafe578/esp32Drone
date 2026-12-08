@@ -36,6 +36,40 @@ def test_geo_lines_forwarded_status_not():
     assert texts == ['GEO,wsqqqxy1k,10,1,1,7.4,8']
 
 
+def test_usb_heartbeat_waits_for_valid_status(monkeypatch):
+    sl, _ = make()
+    serial = sl._ser
+    lines = iter([b'STATUS,invalid\n', b'STATUS,0,-1,-1,0,0,0\n'])
+
+    def readline():
+        line = next(lines, None)
+        if line is None:
+            sl._stop.set()
+            return b''
+        assert not serial.written
+        return line
+
+    monkeypatch.setattr(sl._stop, 'wait', lambda timeout: None)
+    monkeypatch.setattr(link, 'serial', type('SerialModule', (), {'Serial': lambda *a, **k: serial}))
+    serial.readline = readline
+    serial.reset_input_buffer = lambda: None
+    serial.close = lambda: None
+    sl._run()
+    assert serial.written == [protocol.frame(protocol.FRAME_USB_HEARTBEAT)]
+
+
+def test_serial_reports_confirmed_radio_mode():
+    sl, texts = make()
+    sl._handle_line('STATUS,0,-1,-1,0,0,0')
+    sl._handle_line('RADIO,checking')
+    assert '正在切換' in sl.status()['detail']
+    sl._handle_line('RADIO,lr')
+    assert 'LR 已啟用' in sl.status()['detail']
+    sl._handle_line('RADIO,normal')
+    assert '一般 ESP-NOW' in sl.status()['detail']
+    assert texts == []
+
+
 def test_arm_confirmed_by_status():
     sl, _ = make()
     sl._handle_line('STATUS,0,-1,-1,0,0,0')
@@ -53,6 +87,23 @@ def test_arm_times_out_without_status():
     t = time.monotonic()
     assert sl.arm() is False
     assert time.monotonic() - t < 3
+
+
+def test_arm_waits_for_drone_confirmation():
+    sl, _ = make()
+    sl._handle_line('STATUS,0,20,0,0,0,7.4')
+    def report():
+        sl._handle_line('STATUS,1,20,0,0,0,7.4,0,100,1')
+        assert sl.status()['arm_pending']
+        time.sleep(0.06)
+        sl._handle_line('STATUS,1,20,1,0,0,7.4,0,100,0')
+
+    worker = threading.Timer(0.03, report)
+    worker.start()
+    assert sl.arm()
+    assert sl.status()['drone_armed']
+    assert not sl.status()['arm_pending']
+    worker.join()
 
 
 def test_kill_sends_three_frames():

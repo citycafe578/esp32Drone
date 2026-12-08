@@ -93,12 +93,19 @@ ESP-NOW 是廣播，沒有任何認證的話，附近任何裝置都能送出控
 | 2 | MPU 校正中 |
 | 3 | 電池電壓過低 (`BATTERY_ARM_MIN_CELL_MV` × 電池串數) |
 | 4 | 機身沒放平 (傾角超過 `PREARM_MAX_TILT_DEG`，預設 15 度) |
+| 5 | MPU 沒有回應 (開機時 MPU6050 初始化失敗，飛控沒有啟動) |
 
 GPS 不是解鎖條件。電腦端發現飛機沒有解鎖 (超過 2 秒) 就會把自己也鎖定並顯示原因。
 
 電池保護要先在 `hardware/drone/main.cpp` 設定 `BATTERY_CELLS` (電池串數，0 = 停用) 與 `BATTERY_ADC_PIN`。啟用後，濾波後的每電芯電壓低於 `BATTERY_LOW_CELL_MV` (預設 3400) 時 bit3 為 1，低於 `BATTERY_CRIT_CELL_MV` (預設 3200) 時 bit4 為 1，電腦端會顯示警告 (每 10 秒一次)。門檻是飛行中、含負載壓降的電壓，請依你的電池調整。
 
 ## 地面站 → 電腦的文字行
+
+新版 `STATUS` 在訊號品質後附加 `arm_pending`（1 表示飛機確認中）。地面站收到解鎖請求後，會等待該請求之後的飛機解鎖遙測，確認前只送中立保活。逾時會送鎖定。USB 或 Wi-Fi 中提出請求的一方取得該次操控權，直到鎖定為止。兩個介面的緊急停止都可使用。手機頁面透過 `GET /arm_state` 取得實際狀態。
+
+桌面 USB 模式收到有效 `STATUS` 後，每 400 ms 送一個 type `0x04`、無 payload 的序列幀。地面站只在未解鎖、開發者模式關閉時嘗試 LR。飛機在收到通過既有驗證的 type 5 探測後，才切換 ESP-NOW 發送速率，回傳帶同一個亂數的已認證 type 6 回覆。探測不更新飛行控制的失聯計時器。切換逾時後回到一般 ESP-NOW，解鎖時維持已選的速率。
+
+USB 狀態列 `RADIO,checking`、`RADIO,lr`、`RADIO,normal` 分別表示切換中、雙向 LR 已確認、一般 ESP-NOW。手機熱點維持一般 Wi-Fi，桌面握有 LR 鏈路時地面站拒絕手機控制與調參請求。
 
 不論 USB 序列或 Wi‑Fi (WebSocket 文字訊框)，內容相同：
 

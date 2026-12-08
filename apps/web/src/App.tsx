@@ -147,7 +147,11 @@ const Dashboard: FC = () => {
       </div>
       <div id='other_display'>
         <OtherDataItem title='COURSE' return_data={heading != null ? `${heading.toFixed(0)}°` : '--'} />
-        <OtherDataItem title='HEIGHT' return_data={fmt(telemetry?.alt, 1, ' m')} />
+        <OtherDataItem title={telemetry?.relative_alt != null ? 'HEIGHT ABOVE HOME' : 'TELEMETRY ALT'}
+          return_data={fmt(stale ? null : telemetry?.relative_alt ?? telemetry?.alt, 1, ' m')} />
+        <OtherDataItem title='GPS SATS' return_data={fmt(stale ? null : telemetry?.sats, 0, '')} />
+        <OtherDataItem title='BARO HEIGHT' return_data={fmt(stale ? null : telemetry?.baro_relative_alt, 1, ' m')} />
+        <OtherDataItem title='GROUND CLEARANCE' return_data={fmt(stale ? null : telemetry?.ground_clearance, 2, ' m')} />
         <OtherDataItem title='SPEED' return_data={fmt(telemetry?.speed, 1, ' m/s')} />
         <OtherDataItem title='HOME' return_data={formatDistance(telemetry?.distance_home)} />
         <OtherDataItem title='BATTERY' return_data={fmt(telemetry?.battery, 1, ' V')} />

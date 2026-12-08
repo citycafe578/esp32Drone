@@ -1,16 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useSetting } from './useSetting'
+import { playWarningSound } from '../lib/warningSound'
 import type { Telemetry } from '../types'
-
-const sounds = import.meta.glob('../sounds/*.mp3', { eager: true, query: '?url', import: 'default' }) as Record<string, string>
-
-function playWarning(n: number, volume: number): void {
-  const url = sounds[`../sounds/${n}.mp3`]
-  if (!url) return
-  const audio = new Audio(url)
-  audio.volume = Math.min(1, Math.max(0, volume))
-  audio.play().catch(() => undefined) // 瀏覽器尚未有使用者互動時會被擋，忽略
-}
 
 const cm = (v: string | undefined): number | null => {
   if (!v || v.toUpperCase() === 'OFF') return null
@@ -33,7 +24,7 @@ export function useWarnings(telemetry: Telemetry | null, stale: boolean, armed: 
   useEffect(() => {
     if (!armed) { reachedMin.current = false; reachedWarn.current = false }
     const out: string[] = []
-    const altCm = telemetry?.alt != null ? telemetry.alt * 100 : null
+    const altCm = telemetry?.relative_alt != null ? telemetry.relative_alt * 100 : null
 
     if (armed && stale && telemetry) out.push('GPS 訊號中斷')
 
@@ -49,9 +40,7 @@ export function useWarnings(telemetry: Telemetry | null, stale: boolean, armed: 
           out.push(`低空警告：高度 ${altCm.toFixed(0)} cm < ${lowWarn} cm`)
           if (Date.now() - lastSound.current > 5000) {
             lastSound.current = Date.now()
-            const n = parseInt(String(other.LAWSE ?? '').replace(/\D/g, ''), 10) || 1
-            const vol = Number(other.sfxVolume ?? 100)
-            playWarning(n, (Number.isFinite(vol) ? vol : 100) / 100)
+            playWarningSound(other.LAWSE, other.sfxVolume)
           }
         }
       }
@@ -60,6 +49,10 @@ export function useWarnings(telemetry: Telemetry | null, stale: boolean, armed: 
         else if (armed && reachedMin.current) out.push(`低於最低巡航高度 ${minCruise} cm`)
       }
       if (maxCruise != null && altCm > maxCruise) out.push(`超過最高巡航高度 ${maxCruise} cm`)
+    }
+    if (armed && !stale && altCm == null &&
+        [drone.lowAltitudeWarning, drone.minimumCruisingAltitude, drone.maximumCruisingAltitude].some(v => cm(v) != null)) {
+      out.push('高度告警暫停：起飛前需有有效高度並按 H 設定基準')
     }
 
     const fence = cm(drone.geoFenceRadius)

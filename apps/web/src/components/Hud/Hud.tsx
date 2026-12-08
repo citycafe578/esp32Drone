@@ -30,7 +30,7 @@ const Hud: FC<HudProps> = ({ bridgeConnected, control, gpsStale, hasFix, padConn
       )}
       <Chip ok={padConnected} label="PAD" title="搖桿" />
       <Chip ok={hasFix ? !gpsStale : false} label={!hasFix ? 'NO GPS' : gpsStale ? 'GPS LOST' : 'GPS'} />
-      <Chip ok={control.armed ? false : null} label={control.armed ? 'ARMED' : 'LOCKED'} />
+      <Chip ok={control.armed ? false : null} label={control.armed ? 'ARMED' : control.link.arm_pending ? 'ARM REQUESTED' : 'LOCKED'} />
     </div>
     <div className="hud-toasts">
       {warnings.map(w => <div key={w} className="hud-toast warning">⚠ {w}</div>)}

@@ -12,3 +12,8 @@
 .fr-actions { display: flex; gap: 8px; }
 .fr-empty { color: var(--text-2); font-size: 0.85rem; }
 .fr-error { color: var(--bad); font-size: 0.85rem; }
+.fr-board { display: grid; gap: 8px; width: 100%; overflow-wrap: anywhere; }
+.fr-plot { margin: 0; padding: 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.fr-plot figcaption { font-size: 0.85rem; }
+.fr-plot svg { display: block; width: 100%; }
+.fr-plot text { fill: var(--text-2); font-size: 11px; }

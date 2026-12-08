@@ -5,6 +5,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FC, PointerEvent as ReactPointerEvent } from 'react'
 import { Circle, MapContainer, Marker, Polyline, TileLayer } from 'react-leaflet'
 import { shortestDelta } from '../../lib/geo'
+import { useSetting } from '../../hooks/useSetting'
 import type { LatLng, Telemetry } from '../../types'
 
 const DEFAULT_CENTER: [number, number] = [25.033, 121.5654]
@@ -64,6 +65,8 @@ const MapComponent: FC<MapProps> = ({
   telemetry, stale, trail, home, waypoints,
   onAddWaypoint, onSetHome, onClearAll, defaultFollow = true, defaultRotate = true,
 }) => {
+  const droneSettings = useSetting<Record<string, string>>('droneSettings', {})
+  const fenceRadius = Number(droneSettings.geoFenceRadius)
   const outerRef = useRef<HTMLDivElement>(null)
   const rotorRef = useRef<HTMLDivElement>(null)
   const [map, setMap] = useState<L.Map | null>(null)
@@ -197,6 +200,10 @@ const MapComponent: FC<MapProps> = ({
           {trailPts.length > 1 && <Polyline positions={trailPts} pathOptions={{ color: '#3ea6ff', weight: 3, opacity: 0.85 }} />}
           {wpPts.length > 1 && <Polyline positions={wpPts} pathOptions={{ color: '#ffb020', weight: 2, dashArray: '6 6' }} />}
           {home && <Marker position={[home.lat, home.lng]} icon={homeIcon} interactive={false} />}
+          {home && Number.isFinite(fenceRadius) && fenceRadius > 0 && (
+            <Circle center={[home.lat, home.lng]} radius={fenceRadius} interactive={false}
+              pathOptions={{ color: '#ffb020', weight: 2, dashArray: '6 6', fillOpacity: 0.05 }} />
+          )}
           {waypoints.map((p, i) => (
             <Marker key={`${i}-${p.lat}-${p.lng}`} position={[p.lat, p.lng]} icon={labelIcon(String(i + 1), 'wp')} interactive={false} />
           ))}
@@ -223,7 +230,7 @@ const MapComponent: FC<MapProps> = ({
         <button title={rotate ? 'Heading up (click for north up)' : 'North up (click for heading up)'} className={`btn-icon ${rotate ? 'on' : ''}`} onClick={() => setRotate(r => !r)}>
           {rotate ? 'HDG' : 'N'}
         </button>
-        {onSetHome && <button className='btn-icon' title="Set home here" onClick={onSetHome}>H</button>}
+        {onSetHome && <button className='btn-icon' title="Set home here and zero relative height" onClick={onSetHome}>H</button>}
         {onClearAll && (
           <button className='btn-icon' title="Clear all map data (trail, home, waypoints)"
             onClick={() => { if (window.confirm('清除地圖上所有資料？\n(軌跡、起飛點、航點)')) onClearAll() }}>✕</button>

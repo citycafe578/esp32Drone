@@ -27,6 +27,7 @@ class TelemetryHub:
         self._lock = threading.RLock()
         self.latest: Optional[dict[str, Any]] = None
         self.home: Optional[dict[str, float]] = None
+        self._home_alt: Optional[float] = None
         self._last_heading: Optional[float] = None
         self._prev_pos: Optional[tuple[float, float]] = None
         self._rec: list[dict[str, Any]] = []
@@ -79,6 +80,8 @@ class TelemetryHub:
         if self.home is None:
             self.home = {'lat': lat, 'lng': lng}
         dist_home = round(haversine(self.home['lat'], self.home['lng'], lat, lng), 1)
+        alt = s.get('alt')
+        relative_alt = round(alt - self._home_alt, 2) if alt is not None and self._home_alt is not None else None
 
         payload = {
             'ts': now,
@@ -86,7 +89,7 @@ class TelemetryHub:
             'lat': lat, 'lng': lng, 'accuracy_m': accuracy,
             'heading': None if heading is None else round(heading, 1),
             'heading_source': source if heading is not None else None,
-            'alt': s.get('alt'), 'speed': s.get('speed'),
+            'alt': alt, 'relative_alt': relative_alt, 'speed': s.get('speed'),
             'battery': s.get('battery'), 'sats': s.get('sats'),
             'home': dict(self.home), 'distance_home': dist_home,
         }
@@ -102,13 +105,16 @@ class TelemetryHub:
     def set_home(self, lat: float, lng: float) -> dict:
         with self._lock:
             self.home = {'lat': float(lat), 'lng': float(lng)}
+            self._home_alt = None
             return dict(self.home)
 
     def set_home_here(self) -> Optional[dict]:
         with self._lock:
-            if self.latest is None:
+            if self.latest is None or time.time() - self._last_rx > 3.0:
                 return None
-            return self.set_home(self.latest['lat'], self.latest['lng'])
+            home = self.set_home(self.latest['lat'], self.latest['lng'])
+            self._home_alt = self.latest['alt']
+            return home
 
     def clear_trail(self) -> None:
         with self._lock:
@@ -119,6 +125,7 @@ class TelemetryHub:
         with self._lock:
             self.trail.clear()
             self.home = None
+            self._home_alt = None
 
     # ── 飛行紀錄 ──────────────────────────────────────────────────
     def _record(self, p: dict[str, Any]) -> None:

@@ -18,7 +18,7 @@ constexpr uint8_t kMagic0 = 0xA5;
 constexpr uint8_t kMagic1 = 0x5A;
 constexpr size_t kMaxPayload = 64;
 
-enum FrameType : uint8_t { kControl = 0x01, kTune = 0x02, kGetPid = 0x03 };
+enum FrameType : uint8_t { kControl = 0x01, kTune = 0x02, kGetPid = 0x03, kUsbHeartbeat = 0x04 };
 
 inline uint8_t crc8(const uint8_t *d, size_t n, uint8_t crc = 0) {
   for (size_t i = 0; i < n; i++) {

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Dispatch, FC, SetStateAction } from 'react'
 import '../JoystickSetting/JoystickSetting.css'
 import '../../../App.css'
 import { api } from '../../../api'
 import type { LinkInfo } from '../../../api'
 import { readSetting, saveSetting } from '../../../settingsStore'
+import { playWarningSound } from '../../../lib/warningSound'
 
 interface OtherSettings {
   imageTransmission: string
@@ -53,6 +54,9 @@ const OtherSetting: FC<OtherSettingProps> = ({ theme, setTheme }) => {
   const [ports, setPorts] = useState<Port[]>([])
   const [link, setLink] = useState<LinkInfo | null>(null)
   const [sim, setSim] = useState(false)
+  const preview = useRef<HTMLAudioElement | null>(null)
+
+  useEffect(() => () => preview.current?.pause(), [])
 
   const update = useCallback(<K extends keyof OtherSettings>(key: K, value: OtherSettings[K]) => {
     setS(prev => {
@@ -90,7 +94,9 @@ const OtherSetting: FC<OtherSettingProps> = ({ theme, setTheme }) => {
     ? '— 先連上地面站'
     : age == null
       ? '○ 尚未收到飛機回報'
-      : `${droneOk ? '● 連線中' : '○ 回報逾時'} (${age} ms 前)${link?.link.link_quality != null ? ` · 訊號 ${link.link.link_quality}%` : ''}${link?.link.battery ? ` · ${link.link.battery.toFixed(1)} V` : ''}`
+      : `${droneOk ? '● 連線中' : '○ 回報逾時'} (${age} ms 前)${link?.link.battery ? ` · ${link.link.battery.toFixed(1)} V` : ''}`
+  const downlink = link?.link.link_quality
+  const controlGap = link?.link.control_max_gap_ms
 
   const wrapStyle = { height: '63vh', width: '100%', display: 'flex', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: '16px' } as const
 
@@ -134,6 +140,8 @@ const OtherSetting: FC<OtherSettingProps> = ({ theme, setTheme }) => {
         <div className='settings'>
           <h1>Drone (ESP-NOW)</h1>
           <span style={{ color: droneOk ? 'var(--ok)' : 'var(--bad)' }}>{droneText}</span>
+          <span>遙測回傳品質：{droneOk && downlink != null ? `${downlink}%` : '無資料'}</span>
+          <span>最長控制封包間隔：{droneOk && controlGap != null ? `${controlGap} ms` : '無資料'}</span>
         </div>
 
         <div className='settings'>
@@ -165,7 +173,12 @@ const OtherSetting: FC<OtherSettingProps> = ({ theme, setTheme }) => {
 
         <div className='settings'>
           <h1>Low Alt Warning SFX</h1>
-          <select value={s.LAWSE} onChange={e => update('LAWSE', e.target.value)}>
+          <select value={s.LAWSE} onChange={e => {
+            const sound = e.target.value
+            preview.current?.pause()
+            preview.current = playWarningSound(sound, s.sfxVolume)
+            update('LAWSE', sound)
+          }}>
             {[1, 2, 3, 4, 5].map(n => <option key={n}>{`Sound Effect ${n}`}</option>)}
           </select>
         </div>

@@ -13,6 +13,11 @@ export interface Telemetry {
   heading: number | null
   heading_source: 'sensor' | 'gps' | null
   alt: number | null
+  relative_alt?: number | null
+  /** 氣壓計估算的相對高度，公尺。資料過期時由來源回報 null。 */
+  baro_relative_alt?: number | null
+  /** 向下測距所得的離地高度，公尺。 */
+  ground_clearance?: number | null
   speed: number | null
   battery: number | null
   sats: number | null
@@ -25,6 +30,7 @@ export interface LinkStatus {
   connected: boolean
   detail: string
   ground_armed?: boolean
+  arm_pending?: boolean
   drone_rx_age_ms?: number | null
   drone_armed?: boolean | null
   roll?: number
@@ -38,6 +44,8 @@ export interface LinkStatus {
   arm_refused?: number
   /** 訊號品質 %：最近 2 秒收到的遙測封包比例 */
   link_quality?: number | null
+  /** 飛機端回報的最長有效控制封包間隔，毫秒。 */
+  control_max_gap_ms?: number | null
 }
 
 export interface ControlState {

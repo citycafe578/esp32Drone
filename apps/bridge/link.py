@@ -64,6 +64,7 @@ class BaseLink:
                 age += int((time.monotonic() - self._vitals_at) * 1000)
             st.update({
                 'ground_armed': v['ground_armed'],
+                'arm_pending': v.get('arm_pending', False),
                 'drone_rx_age_ms': age,
                 'drone_armed': v['drone_armed'],
                 'roll': v['roll'], 'pitch': v['pitch'], 'battery': v['battery'],
@@ -195,7 +196,15 @@ class WifiLink(BaseLink):
         return any(self.http_get(path, timeout=1.5) is not None for _ in range(retries))
 
     def arm(self) -> bool:
-        return self._http('/arm')
+        sent_at = time.monotonic()
+        if self.http_get('/arm', timeout=1.5) is None:
+            return False
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if self._vitals_at > sent_at and self._vitals.get('ground_armed') is True and self._vitals.get('drone_armed') is True:
+                return True
+            time.sleep(0.02)
+        return False
 
     def kill(self) -> bool:
         # 鎖定很重要，多試幾次
@@ -216,6 +225,8 @@ class SerialLink(BaseLink):
         self.port = port
         self._ser = None
         self._lock = threading.Lock()
+        self._radio_mode = None
+        self._radio_at = 0.0
 
     # 「已連線」= 序列埠已開啟，而且地面站有在回 STATUS (舊韌體不會回，所以不會誤判成可用)
     @property
@@ -238,10 +249,16 @@ class SerialLink(BaseLink):
                 ser.reset_input_buffer()
                 self._ser = ser
                 self._port_open = True
+                self._vitals_at = self._radio_at = 0.0
+                next_heartbeat = 0.0
                 while not self._stop.is_set():
                     raw = ser.readline()
                     if raw:
                         self._handle_line(raw.decode('utf-8', errors='ignore').strip())
+                    now = time.monotonic()
+                    if self.connected and now >= next_heartbeat:
+                        self._write(protocol.frame(protocol.FRAME_USB_HEARTBEAT))
+                        next_heartbeat = now + 0.4
             except Exception as e:  # noqa: BLE001
                 # Windows 的 pyserial 會把「沒有這個 COM 埠」包成 SerialException，訊息裡才有 FileNotFoundError
                 if isinstance(e, FileNotFoundError) or 'FileNotFoundError' in str(e):
@@ -261,6 +278,13 @@ class SerialLink(BaseLink):
                 ser.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _handle_line(self, line: str) -> None:
+        if line in ('RADIO,normal', 'RADIO,checking', 'RADIO,lr'):
+            self._radio_mode = line.split(',')[1]
+            self._radio_at = time.monotonic()
+        else:
+            super()._handle_line(line)
 
     def _write(self, data: bytes) -> bool:
         ser = self._ser
@@ -300,7 +324,9 @@ class SerialLink(BaseLink):
         if not self.send_command(protocol.CMD_ARM):
             return False
         # 等地面站下一筆 STATUS 回報「已解鎖」
-        return self._wait(lambda: self._vitals_at > sent_at and self._vitals.get('ground_armed') is True, 1.5)
+        return self._wait(lambda: self._vitals_at > sent_at and
+                          self._vitals.get('ground_armed') is True and
+                          self._vitals.get('drone_armed') is True, 1.5)
 
     def kill(self) -> bool:
         return self.send_command(protocol.CMD_KILL, repeat=3)
@@ -326,6 +352,9 @@ class SerialLink(BaseLink):
             st['detail'] = f'已開啟 {self.port}，但地面站沒有回應 (請確認接的是 ground ESP32 且韌體已更新)'
         elif self.connected:
             st['detail'] = f'已連線 {self.port}'
+            if self._radio_mode is not None and time.monotonic() - self._radio_at < self.STATUS_TIMEOUT_S:
+                label = {'normal': '一般 ESP-NOW', 'checking': '正在切換無線鏈路', 'lr': 'LR 已啟用'}
+                st['detail'] += f' · {label[self._radio_mode]}'
         return st
 
 

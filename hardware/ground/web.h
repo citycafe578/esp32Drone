@@ -121,8 +121,47 @@ inline String getControlHTML() {
             }
         }
 
-        function armDrone() { fetch('/arm').then(()=>updateStatus(true)); }
-        function killDrone() { fetch('/kill').then(()=>updateStatus(false)); }
+        function armDrone() { requestArm(); }
+        let shownArmState = 'LOCKED';
+        let armPollBusy = false;
+        async function refreshArm() {
+            if (armPollBusy) return;
+            armPollBusy = true;
+            try {
+                const response = await fetch('/arm_state', {cache: 'no-store'});
+                if (!response.ok) return;
+                const [state, reason] = (await response.text()).split(',');
+                if (state === shownArmState) return;
+                const wasPending = shownArmState === 'PENDING';
+                shownArmState = state;
+                if (state === 'PENDING') {
+                    document.getElementById('armStatus').innerText = '確認解鎖中';
+                } else {
+                    updateStatus(state === 'ARMED');
+                    if (wasPending && state === 'LOCKED') {
+                        const reasons = {1:'MPU 未校正', 2:'MPU 校正中', 3:'電池電壓過低', 4:'機身未放平', 5:'MPU 未回應'};
+                        document.getElementById('armStatus').innerText = reasons[reason] || '解鎖未確認';
+                    }
+                }
+            } catch {
+                if (shownArmState !== 'LOCKED') {
+                    shownArmState = 'LOCKED';
+                    updateStatus(false);
+                    document.getElementById('armStatus').innerText = '狀態未確認';
+                }
+            } finally {
+                armPollBusy = false;
+            }
+        }
+        setInterval(refreshArm, 250);
+        async function requestArm() {
+            try {
+                const response = await fetch('/arm', {cache: 'no-store'});
+                if (!response.ok) { alert('目前無法請求解鎖'); return; }
+                await refreshArm();
+            } catch { alert('無法連線到地面站'); }
+        }
+        function killDrone() { fetch('/kill', {cache: 'no-store'}).then(refreshArm).catch(() => alert('未確認鎖定')); }
 
         // 改為動態計算半徑，適應 RWD 縮放
         function resetJoystick(isLeft) {
@@ -275,22 +314,62 @@ inline String getTuneHTML() {
         }
 
         // percent: 0~100 -> PWM: 1000~1400
+        var thrRange = 400;   // 一般 400 (1000~1400)；開發者模式 1000 (1000~2000)
         function setThrottle(percent) { 
             document.getElementById('thrDisp').innerText = percent + '%'; 
-            currentThrottlePWM = 1000 + Math.round((parseInt(percent) / 100) * 400);
+            currentThrottlePWM = 1000 + Math.round((parseInt(percent) / 100) * thrRange);
         }
         
         function resetThrottle() { document.getElementById('thrSlider').value = 0; setThrottle(0); }
         document.addEventListener('DOMContentLoaded', () => {
             const slider = document.getElementById('thrSlider');
-            if (slider) { slider.addEventListener('touchend', resetThrottle); slider.addEventListener('mouseup', resetThrottle); }
+            if (slider) { var springBack = () => { if (thrRange === 400) resetThrottle(); }; slider.addEventListener('touchend', springBack); slider.addEventListener('mouseup', springBack); }
         });
 
         function armDrone() {
             if (document.getElementById('thrSlider').value > 5) alert("請先將油門拉到 0% 再解鎖");
-            else fetch('/arm').then(()=>updateStatus(true));
+            else requestArm();
         }
-        function killDrone() { fetch('/kill').then(()=>updateStatus(false)); }
+        let shownArmState = 'LOCKED';
+        let armPollBusy = false;
+        async function refreshArm() {
+            if (armPollBusy) return;
+            armPollBusy = true;
+            try {
+                const response = await fetch('/arm_state', {cache: 'no-store'});
+                if (!response.ok) return;
+                const [state, reason] = (await response.text()).split(',');
+                if (state === shownArmState) return;
+                const wasPending = shownArmState === 'PENDING';
+                shownArmState = state;
+                if (state === 'PENDING') {
+                    document.getElementById('armStatus').innerText = '確認解鎖中';
+                } else {
+                    updateStatus(state === 'ARMED');
+                    if (wasPending && state === 'LOCKED') {
+                        const reasons = {1:'MPU 未校正', 2:'MPU 校正中', 3:'電池電壓過低', 4:'機身未放平', 5:'MPU 未回應'};
+                        document.getElementById('armStatus').innerText = reasons[reason] || '解鎖未確認';
+                    }
+                }
+            } catch {
+                if (shownArmState !== 'LOCKED') {
+                    shownArmState = 'LOCKED';
+                    updateStatus(false);
+                    document.getElementById('armStatus').innerText = '狀態未確認';
+                }
+            } finally {
+                armPollBusy = false;
+            }
+        }
+        setInterval(refreshArm, 250);
+        async function requestArm() {
+            try {
+                const response = await fetch('/arm', {cache: 'no-store'});
+                if (!response.ok) { alert('目前無法請求解鎖'); return; }
+                await refreshArm();
+            } catch { alert('無法連線到地面站'); }
+        }
+        function killDrone() { fetch('/kill', {cache: 'no-store'}).then(refreshArm).catch(() => alert('未確認鎖定')); }
         
         function sendPIDUpdate() {
             const axis = document.getElementById('axis').value, param = document.getElementById('param').value, value = document.getElementById('pidValue').value;
@@ -323,6 +402,24 @@ inline String getTuneHTML() {
                 <button style="flex:1;" onclick="if(document.getElementById('thrSlider').value>5) return alert('油門需歸零'); fetch('/mpu');">陀螺儀校正</button>
                 <button style="flex:1;" onclick="if(document.getElementById('thrSlider').value>5) return alert('油門需歸零'); fetch('/clearMpu');">清除校正</button>
             </div>
+        </div>
+
+        <div class="card">
+            <h3>開發者模式 (滿油門)</h3>
+            <p style="margin:0; color:var(--warn); font-size:0.85rem;">油門滑桿放寬到 1000~2000，沒解鎖也會直接輸出給馬達，放開滑桿不會自動歸零。請先拆槳或固定機身。鎖定、斷線或重開機後自動關閉。</p>
+            <p style="margin:0; font-size:0.85rem;">ESC 校正：開啟後先把滑桿拉到 100%，再接上電池，等 ESC 提示音後按「油門歸零」。</p>
+            <button onclick="resetThrottle()">油門歸零</button>
+            <label style="display:flex; gap:8px; align-items:center;"><input type="checkbox" id="devToggle" onchange="devSet(this.checked)"> 開啟開發者模式</label>
+            <script>
+                function devApply(on) { thrRange = on ? 1000 : 400; document.getElementById('devToggle').checked = on; resetThrottle(); }
+                function devSet(on) {
+                    var box = document.getElementById('devToggle');
+                    if (on && !confirm('開發者模式的油門最高 100%，請確認已拆槳或機身已固定。確定開啟？')) { box.checked = false; return; }
+                    if (document.getElementById('thrSlider').value > 5) { box.checked = !on; return alert('油門需歸零'); }
+                    fetch('/dev?on=' + (on ? 1 : 0)).then(r => r.text()).then(t => { if (t === 'OK') devApply(on); else { box.checked = !on; alert('飛機仍處於解鎖狀態，請先鎖定'); } });
+                }
+                setInterval(() => { fetch('/devstate').then(r => r.text()).then(t => { var on = t === '1'; if (on !== (thrRange === 1000)) devApply(on); }).catch(() => {}); }, 2000);
+            </script>
         </div>
 
         <div class="card">

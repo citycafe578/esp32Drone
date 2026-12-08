@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <WebSocketsServer.h>
@@ -17,7 +18,11 @@ WebSocketsServer webSocket(81);
 Preferences prefs;
 
 
-bool motorArmed = false;
+std::atomic<bool> motorArmed{false};
+static std::atomic<bool> armPending{false};
+enum class ControlOwner { None, Usb, Wifi };
+static std::atomic<ControlOwner> controlOwner{ControlOwner::None};
+static uint32_t armRequestedAt = 0;
 int throttle = 1000;
 unsigned long lastRecvTime = 0;
 
@@ -27,6 +32,10 @@ AxisPID rollPID = {0,0,0}, pitchPID = {0,0,0}, yawPID = {0,0,0};
 namespace Flight{
   constexpr int SafeThrottle = 1400;
 }
+// 開發者模式 (手機頁面)：油門上限 1400 → 2000，沒解鎖時也直接輸出油門 (可做 ESC 校正)。
+// 未解鎖時才能開，鎖定 / KILL / 重開機都會關閉。電腦 (雙搖桿) 的油門仍維持 1400。
+volatile bool devMode = false;
+static inline int thrCap() { return devMode ? 2000 : Flight::SafeThrottle; }
 
 // ESPNOW
 #pragma pack(1)
@@ -99,9 +108,65 @@ unsigned long lastStatusMs = 0;
 // MAC (暫時是廣播)
 uint8_t droneAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; 
 esp_now_peer_info_t peerInfo = {};
+enum class RadioMode { Normal, Checking, LongRange, Returning };
+static RadioMode radioMode = RadioMode::Normal;
+static std::atomic<bool> desktopOwnsRadio{false};
+static std::atomic<uint32_t> expectedLrReply{0}, receivedLrReply{0};
+static SemaphoreHandle_t phoneMutex = nullptr;
+static bool lrAvailable = false, lrAttempted = false, usbSeen = false;
+static uint32_t lastUsb = 0, modeSince = 0, lastLrSend = 0, lastLrReply = 0;
+
+static void serviceRadio() {
+    constexpr uint32_t usbTimeout = 1500;
+    const uint32_t now = millis();
+    const bool usb = usbSeen && now - lastUsb < usbTimeout;
+    if (!usb) lrAttempted = false;
+
+    if (receivedLrReply.exchange(0)) {
+        lastLrReply = now;
+        if (radioMode == RadioMode::Checking) radioMode = RadioMode::LongRange;
+    }
+    if (radioMode == RadioMode::Returning && now - modeSince >= 1600) {
+        radioMode = RadioMode::Normal;
+        desktopOwnsRadio.store(false);
+    }
+    if (motorArmed || armPending || devMode) return;
+    if (radioMode == RadioMode::Checking || radioMode == RadioMode::LongRange) {
+        const uint32_t reference = radioMode == RadioMode::Checking ? modeSince : lastLrReply;
+        if (!usb || now - reference >= 1200) {
+            esp_now_peer_info_t normalPeer = peerInfo;
+            normalPeer.ifidx = WIFI_IF_AP;
+            if (esp_now_mod_peer(&normalPeer) == ESP_OK) {
+                peerInfo = normalPeer;
+                expectedLrReply.store(0);
+                radioMode = RadioMode::Returning;
+                modeSince = now;
+            }
+        }
+        return;
+    }
+    if (!lrAvailable || !usb || lrAttempted || radioMode != RadioMode::Normal) return;
+    if (xSemaphoreTake(phoneMutex, 0) != pdTRUE) return;
+    if (!motorArmed && !devMode && droneArmed != 1) {
+        lrAttempted = true;
+        esp_now_peer_info_t lrPeer = peerInfo;
+        lrPeer.ifidx = WIFI_IF_STA;
+        if (esp_now_mod_peer(&lrPeer) == ESP_OK) {
+            peerInfo = lrPeer;
+            desktopOwnsRadio.store(true);
+            radioMode = RadioMode::Checking;
+            modeSince = now;
+            lastLrSend = now;
+        }
+    }
+    xSemaphoreGive(phoneMutex);
+}
 
 // 送往飛機的封包一律加上計數器與標籤 (hardware/common/link_auth.h)；飛機會丟掉沒有或標籤不對的封包
 uint32_t txCounter = 0;
+// 診斷計數 (序列埠 [Link] 行)：送給飛機成功 / 失敗，收到的所有 ESP-NOW 封包
+volatile uint32_t gTxOk = 0, gTxFail = 0, gRxAny = 0;
+void onEspNowSent(const uint8_t *mac, esp_now_send_status_t status){ if (status == ESP_NOW_SEND_SUCCESS) gTxOk++; else gTxFail++; }
 SemaphoreHandle_t txMutex = nullptr;   // 讓「取得計數器 + 送出」不被另一個任務插隊，飛機才不會看到亂序而丟包
 esp_err_t sendToDrone(const void *body, size_t len){
     uint8_t buf[64];
@@ -143,7 +208,7 @@ void load_PID_config(){
     prefs.end();
 }
 
-void sendCommandToDrone(int16_t cmdCode){
+esp_err_t sendCommandToDrone(int16_t cmdCode){
     ESPNowControlPacket packet;
     packet.type = 0;
     packet.throttle = 1000;
@@ -151,7 +216,49 @@ void sendCommandToDrone(int16_t cmdCode){
     packet.pitch = 1500;
     packet.yaw = 1500;
     packet.cmd = cmdCode;
-    sendToDrone(&packet, sizeof(packet));
+    return sendToDrone(&packet, sizeof(packet));
+}
+
+static void lockControl() {
+    motorArmed = false;
+    armPending = false;
+    throttle = 1000;
+    devMode = false;
+    sendCommandToDrone(2);
+    controlOwner = ControlOwner::None;
+}
+
+static bool requestArm(ControlOwner owner) {
+    const uint32_t now = millis();
+    if (motorArmed || armPending || devMode || throttle > 1050 || droneArmed != 0 ||
+        !lastDroneRxMs || now - lastDroneRxMs > 650 ||
+        (radioMode != RadioMode::Normal &&
+         (radioMode != RadioMode::LongRange || now - lastLrReply >= 1200))) return false;
+    controlOwner = owner;
+    armRequestedAt = now;
+    lastRecvTime = now;
+    armPending = true;
+    if (sendCommandToDrone(1) == ESP_OK) return true;
+    armPending = false;
+    controlOwner = ControlOwner::None;
+    return false;
+}
+
+static void serviceArm() {
+    const uint32_t now = millis();
+    if ((armPending || motorArmed) && now - lastRecvTime > 1000) {
+        lockControl();
+    } else if (armPending) {
+        const uint32_t age = now - armRequestedAt;
+        if (age >= 850) {
+            lockControl();
+        } else if (droneArmed == 1 && now - lastDroneRxMs < age) {
+            motorArmed = true;
+            armPending = false;
+        }
+    } else if (motorArmed && (droneArmed == 0 || now - lastDroneRxMs > 1000)) {
+        lockControl();
+    }
 }
 
 
@@ -191,6 +298,14 @@ int axisIndex(const char *axis){
 
 // ESP-NOW 接收：飛機回傳遙測 (type 2)
 void onEspNowRecv(const uint8_t *mac, const uint8_t *data, int len){
+    gRxAny++;
+    if (len == 1 + linkauth::kTrailer && data[0] == 6) {
+        size_t bodyLen;
+        uint32_t nonce;
+        if (linkauth::open(data, len, &bodyLen, &nonce) && nonce &&
+            expectedLrReply.compare_exchange_strong(nonce, 0)) receivedLrReply.store(1);
+        return;
+    }
     if (len == sizeof(ESPNowPidReportPacket) && data[0] == 4){
         ESPNowPidReportPacket rp;
         memcpy(&rp, data, sizeof(rp));
@@ -254,7 +369,7 @@ void sendStatus(){
     long age = lastDroneRxMs ? (long) (millis() - lastDroneRxMs) : -1;
     if (age < 0) quality = -1;
     char line[112];
-    snprintf(line, sizeof(line), "STATUS,%d,%ld,%d,%.1f,%.1f,%.2f,%u,%d", motorArmed ? 1 : 0, age, (int) droneArmed, droneRoll, dronePitch, droneBattery, (unsigned) droneFlags, quality);
+    snprintf(line, sizeof(line), "STATUS,%d,%ld,%d,%.1f,%.1f,%.2f,%u,%d,%d", motorArmed ? 1 : 0, age, (int) droneArmed, droneRoll, dronePitch, droneBattery, (unsigned) droneFlags, quality, armPending ? 1 : 0);
     emitLine(line);
 }
 
@@ -274,18 +389,25 @@ void requestDronePid(){
 
 // 電腦 -> 地面站 的序列幀
 void handleSerialFrame(const gcs::Frame &f){
-    if (f.type == gcs::kControl){
+    if (f.type == gcs::kUsbHeartbeat && f.len == 0) {
+        usbSeen = true;
+        lastUsb = millis();
+    } else if (f.type == gcs::kControl){
         gcs::ControlCmd c;
         if (!gcs::parseControl(f, c)) return;
+        if (c.cmd == 2) { lockControl(); return; }
+        if (controlOwner == ControlOwner::Wifi) return;
         lastRecvTime = millis();
         switch (c.cmd){
-            case 1: motorArmed = true; sendCommandToDrone(1); return;
-            case 2: motorArmed = false; throttle = 1000; sendCommandToDrone(2); return;
-            case 3: if (!motorArmed) sendCommandToDrone(3); return;
-            case 4: if (!motorArmed) sendCommandToDrone(4); return;
+            case 1:
+                throttle = c.throttle;
+                requestArm(ControlOwner::Usb);
+                return;
+            case 3: if (!motorArmed && !armPending) sendCommandToDrone(3); return;
+            case 4: if (!motorArmed && !armPending) sendCommandToDrone(4); return;
             default: break;
         }
-        throttle = constrain((int) c.throttle, 1000, Flight::SafeThrottle);
+        throttle = constrain((int) c.throttle, 1000, Flight::SafeThrottle);   // 電腦 (雙搖桿) 一律維持 1000~1400
         if (motorArmed){
             ESPNowControlPacket pk;
             pk.type = 0;
@@ -296,6 +418,8 @@ void handleSerialFrame(const gcs::Frame &f){
             pk.cmd = 0;
             sendToDrone(&pk, sizeof(pk));
         }
+    } else if (controlOwner == ControlOwner::Wifi || armPending) {
+        return;
     } else if (f.type == gcs::kTune){
         gcs::TuneCmd t;
         if (gcs::parseTune(f, t)) applyTune(t.axis, t.p, t.i, t.d);
@@ -307,6 +431,7 @@ void handleSerialFrame(const gcs::Frame &f){
 
 // WebSocket
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length){
+    if (desktopOwnsRadio.load() || controlOwner == ControlOwner::Usb) return;
     if (type == WStype_BIN && length == 10){
         // 從 payload 提取手機端發送的資料
         uint16_t raw_throttle = payload[0] | (payload[1] << 8);
@@ -314,7 +439,7 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
         int16_t raw_pitch = payload[4] | (payload[5] << 8);
         int16_t raw_yaw = payload[6] | (payload[7] << 8);
         
-        throttle = constrain(raw_throttle, 1000, Flight::SafeThrottle);
+        throttle = constrain(raw_throttle, 1000, thrCap());
         lastRecvTime = millis();
 
         if (motorArmed){
@@ -334,8 +459,11 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
 
 void WifiTask(void *pvParameters){
     while (true) {
-        server.handleClient();
-        webSocket.loop();
+        if (xSemaphoreTake(phoneMutex, 0) == pdTRUE) {
+            server.handleClient();
+            webSocket.loop();
+            xSemaphoreGive(phoneMutex);
+        }
 
         // 把 GEO / STATUS / PID 文字行推給 Wi‑Fi 連線的電腦
         if (outMutex && xSemaphoreTake(outMutex, 0) == pdTRUE){
@@ -345,13 +473,6 @@ void WifiTask(void *pvParameters){
             if (pending.length() && webSocket.connectedClients() > 0) webSocket.broadcastTXT(pending);
         }
         
-        // 防失控
-        if (motorArmed && (millis() - lastRecvTime > 1000)){
-            motorArmed = false;
-            throttle = 1000;
-            sendCommandToDrone(2); // cmd = 2 (KILL)
-            Serial.println("Phone connection timeout! Sent KILL to drone.");
-        }
         vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 }
@@ -361,13 +482,17 @@ void setup(){
     delay(300);
     Serial.println("\n=== GROUND STATION (ESP-NOW Relay) ===");
     outMutex = xSemaphoreCreateMutex();
+    phoneMutex = xSemaphoreCreateMutex();
 
     // AP
     WiFi.persistent(false);
-    WiFi.mode(WIFI_AP);
+    WiFi.mode(WIFI_AP_STA);
     // 強制指定 Channel (ESP-NOW 兩端必須在同一個 Channel)
     WiFi.softAP(ssid, password, 1, 0, 4); 
     esp_wifi_set_max_tx_power(78); // 地面站可以火力全開
+    lrAvailable = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+                                       WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR) == ESP_OK &&
+                  esp_wifi_config_espnow_rate(WIFI_IF_STA, WIFI_PHY_RATE_LORA_250K) == ESP_OK;
     Serial.println("GCS IP: " + WiFi.softAPIP().toString());
 
     // 2. 初始化 ESP-NOW
@@ -377,6 +502,7 @@ void setup(){
     }
     
     esp_now_register_recv_cb(onEspNowRecv);
+    esp_now_register_send_cb(onEspNowSent);
     txMutex = xSemaphoreCreateMutex();
     txCounter = esp_random();   // 每次開機從隨機值開始；飛機久沒收到封包時會重新同步
 
@@ -407,6 +533,7 @@ void setup(){
     
     // 向飛機要實際的 PID，等最多 0.7 秒；沒收齊的軸用地面站快取補上。回傳 PID,軸,p,i,d 文字行
     server.on("/pid", []() {
+        if (desktopOwnsRadio.load()) { server.send(409, "text/plain", "USB active"); return; }
         requestDronePid();
         unsigned long t0 = millis();
         while (pidReceivedMask != 31 && millis() - t0 < 700) delay(10);
@@ -421,31 +548,54 @@ void setup(){
     });
 
     server.on("/kill", []() { 
-        motorArmed = false; throttle = 1000; 
-        sendCommandToDrone(2); // 傳送 KILL
+        lockControl();
         server.send(200, "text/plain", "KILLED"); 
     });
     
     server.on("/arm", []() { 
-        motorArmed = true; lastRecvTime = millis(); 
-        sendCommandToDrone(1); // 傳送 ARM
-        server.send(200, "text/plain", "ARMED"); 
+        if (desktopOwnsRadio.load() || !requestArm(ControlOwner::Wifi)) {
+            server.send(409, "text/plain", "ARM unavailable"); return;
+        }
+        server.send(202, "text/plain", "PENDING");
+    });
+    server.on("/arm_state", []() {
+        char state[32];
+        snprintf(state, sizeof(state), "%s,%u", armPending ? "PENDING" : motorArmed ? "ARMED" : "LOCKED",
+                 (unsigned) ((droneFlags >> 5) & 7));
+        server.send(200, "text/plain", state);
     });
     
     server.on("/mpu", []() {
-        if (motorArmed) { server.send(200, "text/plain", "ERROR"); return; }
+        if (desktopOwnsRadio.load() || controlOwner == ControlOwner::Usb) { server.send(409, "text/plain", "USB active"); return; }
+        if (motorArmed || armPending) { server.send(200, "text/plain", "ERROR"); return; }
         sendCommandToDrone(3); // 傳送 校正MPU
         server.send(200, "text/plain", "OK");
     });
 
+    server.on("/dev", []() {   // 開發者模式：on=1 開 (需未解鎖) / on=0 關
+        if (desktopOwnsRadio.load() || controlOwner == ControlOwner::Usb) { server.send(409, "text/plain", "USB active"); return; }
+        bool on = server.arg("on") == "1";
+        if (on && (motorArmed || armPending)) { server.send(200, "text/plain", "ERROR"); return; }
+        devMode = on;
+        if (!on) throttle = 1000;
+        sendCommandToDrone(on ? 7 : 8);
+        server.send(200, "text/plain", "OK");
+    });
+
+    server.on("/devstate", []() { server.send(200, "text/plain", devMode ? "1" : "0"); });
+
     server.on("/clearMpu", []() {
-        if (motorArmed) { server.send(200, "text/plain", "ERROR"); return; }
+        if (desktopOwnsRadio.load() || controlOwner == ControlOwner::Usb) { server.send(409, "text/plain", "USB active"); return; }
+        if (motorArmed || armPending) { server.send(200, "text/plain", "ERROR"); return; }
         sendCommandToDrone(4); // 傳送 清除MPU
         server.send(200, "text/plain", "OK");
     });
 
     // 收到更新後傳送封包
     server.on("/update", []() {
+        if (desktopOwnsRadio.load() || controlOwner == ControlOwner::Usb || armPending) {
+            server.send(409, "text/plain", "Control busy"); return;
+        }
         String axis = server.arg("axis");
         String param = server.arg("param");
         float val = atof(server.arg("value").c_str());
@@ -490,10 +640,26 @@ void setup(){
 }
 
 void loop() {
+    { static bool wasArmedG = false; if (wasArmedG && !motorArmed) devMode = false; wasArmedG = motorArmed; }   // 鎖定後關閉開發者模式
     // 電腦 (USB 序列) 的控制 / 調參 / 讀 PID 指令
     gcs::Frame frame;
-    while (Serial.available()){
-        if (serialParser.push((uint8_t) Serial.read(), frame)) handleSerialFrame(frame);
+    if (xSemaphoreTake(phoneMutex, 0) == pdTRUE) {
+        serviceArm();
+        for (int bytes = 0; bytes < 256 && Serial.available(); ++bytes) {
+            if (serialParser.push((uint8_t) Serial.read(), frame)) handleSerialFrame(frame);
+        }
+        xSemaphoreGive(phoneMutex);
+    }
+    serviceRadio();
+    if ((radioMode == RadioMode::Checking || radioMode == RadioMode::LongRange) &&
+        millis() - lastLrSend >= 250) {
+        lastLrSend = millis();
+        uint32_t nonce = esp_random();
+        if (!nonce) nonce = 1;
+        expectedLrReply.store(nonce);
+        uint8_t probe[5] = {5};
+        memcpy(probe + 1, &nonce, sizeof(nonce));
+        sendToDrone(probe, sizeof(probe));
     }
     // 飛機回傳的遙測轉給電腦
     if (telemPending){
@@ -518,11 +684,27 @@ void loop() {
     static unsigned long lastKeepaliveMs = 0;
     if (!motorArmed && millis() - lastKeepaliveMs >= 100){
         lastKeepaliveMs = millis();
-        sendCommandToDrone(0);
+        if (devMode) {   // 開發者模式：保活封包帶手機油門；每 5 包夾 4 包 cmd 7 讓飛機 (重開機後) 進入開發者模式
+            static uint8_t n = 0;
+            ESPNowControlPacket pk;
+            pk.type = 0; pk.throttle = throttle; pk.roll = 1500; pk.pitch = 1500; pk.yaw = 1500;
+            pk.cmd = (++n % 5) ? 7 : 0;
+            sendToDrone(&pk, sizeof(pk));
+        } else {
+            sendCommandToDrone(0);
+        }
+    }
+    static unsigned long lastLinkDbgMs = 0;
+    if (millis() - lastLinkDbgMs >= 3000){
+        lastLinkDbgMs = millis();
+        Serial.printf("[Link] esp-now tx_ok=%u tx_fail=%u rx_any=%u\n", (unsigned) gTxOk, (unsigned) gTxFail, (unsigned) gRxAny);
     }
     if (millis() - lastStatusMs >= 500){
         lastStatusMs = millis();
         sendStatus();
+        const char *mode = radioMode == RadioMode::LongRange && millis() - lastLrReply < 1200 ? "lr"
+                         : radioMode == RadioMode::Normal ? "normal" : "checking";
+        Serial.printf("RADIO,%s\n", mode);
     }
     delay(1);
 }

@@ -96,6 +96,23 @@ def test_failed_arm_does_not_arm():
     assert not cs.armed
 
 
+def test_speed_mode_scales_only_roll_and_pitch_while_held(monkeypatch):
+    monkeypatch.setattr(ControlSession, '_loop', lambda self: None)
+    link = FakeLink()
+    cs, _ = make(link)
+    cs.update({'start_up': 1})
+    frame = {'throttle': 1400, 'roll': 2000, 'pitch': 1000, 'yaw': 1800}
+    cs.update({**frame, 'speed_mode': 1})
+    cs._tick(time.monotonic())
+    st, armed = link.sent[-1]
+    assert armed
+    assert (st.throttle, st.roll, st.pitch, st.yaw) == (1400, 1750, 1250, 1800)
+    cs.update(frame)
+    cs._tick(time.monotonic())
+    st, _ = link.sent[-1]
+    assert (st.roll, st.pitch) == (2000, 1000)
+
+
 def _armed_session(link):
     cs, ev = make(link)
     cs.update({'throttle': 1000, 'start_up': 1})

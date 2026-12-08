@@ -219,7 +219,9 @@ flowchart LR
 
 ## 尚未實作 (需要韌體配合)
 
-* 自動返航 (Auto Return Home)、自動降落 (Auto Landing)、速度模式、避障：設定頁可以存，但韌體端還沒有對應功能。
+* 自動返航 (Auto Return Home)、自動降落 (Auto Landing) 和主動避障尚未實作。主動避障需要測距感測器。
+* 按住 Speed Mode 時，Python bridge 將橫滾與俯仰的搖桿輸入減為一半。油門和偏航維持原輸入。
+* 地理圍欄在地圖上標出警戒範圍並提示越界。起飛前取得 GPS 高度後，可按地圖的 H 將當前高度設為告警基準。高度與圍欄均為操作提示。
 * 電池電壓與 GPS：韌體已寫好，但要在 `hardware/drone/main.cpp` 開頭設定腳位並接上硬體才會有資料。
 * 飛機端尚未接上 GPS (見 `telemetry-protocol.md`)，所以地圖沒有位置資料。
 

@@ -15,8 +15,8 @@ const CONTROL_AXES = [
 
 const CONTROL_BTNS = [
     { key: 'start up', label: 'Start Up' },
-    { key: 'speed mode', label: 'Speed Mode' },
-    { key: 'obstacle avoidance', label: 'Obstacle Avoidance' },
+    { key: 'speed mode', label: 'Speed Mode（按住降低橫滾與俯仰靈敏度）' },
+    { key: 'obstacle avoidance', label: 'Obstacle Avoidance（等待測距感測器）' },
     { key: 'still dont know', label: 'Still Dont Know' },
     { key: 'emergency stop', label: 'Emergency Stop' },
 ]

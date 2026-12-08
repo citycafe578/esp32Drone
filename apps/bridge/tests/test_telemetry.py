@@ -33,6 +33,18 @@ def test_heading_derived_from_motion_when_missing(tmp_path):
     assert out['heading'] < 5 or out['heading'] > 355
 
 
+def test_relative_altitude_requires_explicit_home_and_resets(tmp_path):
+    hub, _ = make(tmp_path)
+    sample = {'lat': 25, 'lng': 121}
+    assert hub.ingest({**sample, 'alt': 45})['relative_alt'] is None
+    assert hub.set_home_here() == sample
+    out = hub.ingest({**sample, 'alt': 46.2})
+    assert out['relative_alt'] == 1.2 and out['alt'] == 46.2
+    assert hub.ingest(sample)['relative_alt'] is None
+    hub.clear_map()
+    assert hub.ingest({**sample, 'alt': 80})['relative_alt'] is None
+
+
 def test_same_cell_keeps_last_heading(tmp_path):
     hub, _ = make(tmp_path)
     gh = geohash.encode(25.0, 121.5, 9)
