@@ -2,6 +2,8 @@ import { useState } from 'react'
 
 const header = 't_ms,roll_cd,pitch_cd,gyro_roll_d10,gyro_pitch_d10,sp_roll_d10,sp_pitch_d10,out_roll_d10,out_pitch_d10,throttle,battery_mv'
 const headerWithControlAge = `${header},control_age_ms`
+const headerWithYaw = `${headerWithControlAge},gyro_yaw_d10,sp_yaw_d10,out_yaw_d10`
+const supportedHeaders = [header, headerWithControlAge, headerWithYaw]
 const lockReasons: Record<number, string> = {
   1: '地面站發出鎖定指令',
   2: '飛機端控制失聯',
@@ -10,9 +12,11 @@ const lockReasons: Record<number, string> = {
 
 export function parseBoardLog(csv: string) {
   const lines = csv.split(/\r?\n/).map(line => line.trim())
-  const start = lines.findIndex(line => line === header || line === headerWithControlAge)
+  const start = lines.findIndex(line => supportedHeaders.includes(line))
   if (start === -1) throw new Error('找不到飛控 CSV 欄位。請選擇從飛機序列埠匯出的紀錄。')
-  const hasControlAge = lines[start] === headerWithControlAge
+  const hasControlAge = lines[start] !== header
+  const yawRates: number[][] | null = lines[start] === headerWithYaw ? [] : null
+  const columns = lines[start].split(',').length
   const controlAges: number[] = []
   let lock: { time: number; controlAge: number; reason: string } | null = null
 
@@ -30,7 +34,7 @@ export function parseBoardLog(csv: string) {
     if (!line || line.startsWith('[')) continue
     const fields = line.split(',')
     const values = fields.map(Number)
-    if (fields.length !== (hasControlAge ? 12 : 11) || fields.some(value => !/^-?\d+$/.test(value.trim())) ||
+    if (fields.length !== columns || fields.some(value => !/^-?\d+$/.test(value.trim())) ||
         !values.every(Number.isSafeInteger) || values[0] < 0 || values[0] > 0xffffffff) {
       throw new Error('CSV 含有無法讀取的取樣。')
     }
@@ -39,6 +43,7 @@ export function parseBoardLog(csv: string) {
       if (age < 0 || age > 0xffffffff) throw new Error('CSV 的控制封包時間無效。')
       controlAges.push(age)
     }
+    yawRates?.push(values.slice(12, 15).map(value => value / 10))
     rows.push({
       time: values[0],
       roll: [values[1] / 100, values[3] / 10, values[5] / 10, values[7] / 10],
@@ -53,7 +58,7 @@ export function parseBoardLog(csv: string) {
     throw new Error('CSV 的取樣時間無效。')
   }
   return {
-    rows, times, controlAges: hasControlAge ? controlAges : null,
+    rows, times, yawRates, controlAges: hasControlAge ? controlAges : null,
     lock: lock && { ...lock, elapsedMs: rows.length ? Math.max(0, (lock.time - rows[0].time) | 0) : null },
   }
 }
@@ -91,9 +96,38 @@ function Plot({ name, times, series, lockTime }: {
   )
 }
 
+function RateReport({ rates, times, axis }: { rates: number[][]; times: number[]; axis: string }) {
+  let integratedError = 0
+  let peakError = 0
+  let peakOutput = 0
+  for (const [index, rate] of rates.entries()) {
+    const [actual, target, output] = rate
+    const error = Math.abs(target - actual)
+    if (index > 0) {
+      const [previousActual, previousTarget] = rates[index - 1]
+      const previousError = Math.abs(previousTarget - previousActual)
+      integratedError += (previousError + error) / 2 * (times[index] - times[index - 1])
+    }
+    peakError = Math.max(peakError, error)
+    peakOutput = Math.max(peakOutput, Math.abs(output))
+  }
+  return (
+    <section className="fr-plot" aria-label={axis + " 角速度追蹤"}>
+      <b>{axis} 角速度追蹤（整段紀錄）</b>
+      <ul>
+        <li>平均絕對角速度誤差：{(integratedError / times[times.length - 1]).toFixed(1)} °/s</li>
+        <li>最大絕對角速度誤差：{peakError.toFixed(1)} °/s</li>
+        <li>最大絕對 PID 輸出：{peakOutput.toFixed(1)} µs</li>
+      </ul>
+    </section>
+  )
+}
+
 export function BoardLog({ file }: { file: ReturnType<typeof parseBoardLog> & { name: string } }) {
-  const [axis, setAxis] = useState<'roll' | 'pitch'>('roll')
-  const data = file.rows.map(row => row[axis])
+  const [selectedAxis, setAxis] = useState<'roll' | 'pitch' | 'yaw'>('pitch')
+  const axis = selectedAxis === 'yaw' && !file.yawRates ? 'pitch' : selectedAxis
+  const attitude = axis === 'yaw' ? null : file.rows.map(row => row[axis])
+  const rates = attitude?.map(row => row.slice(1)) ?? file.yawRates ?? []
   const measured = '#3ea6ff'
   const target = '#ffb020'
   const hasCurves = file.times.length > 1 && file.times[file.times.length - 1] > 0
@@ -106,16 +140,21 @@ export function BoardLog({ file }: { file: ReturnType<typeof parseBoardLog> & { 
         {file.lock.reason}（控制封包距今 {file.lock.controlAge} ms）
       </div>}
       {hasCurves && <>
-      <label>軸向 <select value={axis} onChange={e => setAxis(e.target.value === 'pitch' ? 'pitch' : 'roll')}>
+      <label>軸向 <select value={axis} onChange={e => {
+        const value = e.target.value
+        if (value === 'roll' || value === 'pitch' || value === 'yaw') setAxis(value)
+      }}>
         <option value="roll">橫滾 Roll</option>
         <option value="pitch">俯仰 Pitch</option>
+        {file.yawRates && <option value="yaw">偏航 Yaw</option>}
       </select></label>
-      <Plot name="實際角度 (°)" {...timeline} series={[{ values: data.map(row => row[0]), color: measured }]} />
+      <RateReport rates={rates} times={file.times} axis={axis[0].toUpperCase() + axis.slice(1)} />
+      {attitude && <Plot name="實際角度 (°)" {...timeline} series={[{ values: attitude.map(row => row[0]), color: measured }]} />}
       <Plot name="角速度 (°/s)：藍色實際、橘色目標" {...timeline} series={[
-        { values: data.map(row => row[1]), color: measured },
-        { values: data.map(row => row[2]), color: target },
+        { values: rates.map(row => row[0]), color: measured },
+        { values: rates.map(row => row[1]), color: target },
       ]} />
-      <Plot name="內環 PID 輸出 (µs)" {...timeline} series={[{ values: data.map(row => row[3]), color: measured }]} />
+      <Plot name="角速度 PID 輸出 (µs)" {...timeline} series={[{ values: rates.map(row => row[2]), color: measured }]} />
       {file.controlAges && <Plot name="距上次有效控制封包 (ms)" {...timeline}
         series={[{ values: file.controlAges, color: measured }]} />}
       </>}

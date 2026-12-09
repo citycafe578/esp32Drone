@@ -154,6 +154,9 @@ void FlightTask(void *pvParameters) {
             ls.out_pitch_d10 = (int16_t) constrain(output_rate_pitch * 10.0, -32000, 32000);
             ls.throttle = (uint16_t) throttle;
             ls.battery_mv = batteryMv;
+            ls.gyro_yaw_d10 = (int16_t) constrain(gyro_yaw_rate * 10.0f, -32000, 32000);
+            ls.sp_yaw_d10 = (int16_t) constrain(setpoint_yaw * 10.0, -32000, 32000);
+            ls.out_yaw_d10 = (int16_t) constrain(output_yaw * 10.0, -32000, 32000);
             logCount = logCount + 1;
         }
 

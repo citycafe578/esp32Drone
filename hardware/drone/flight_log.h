@@ -10,6 +10,7 @@ struct LogSample {
     int16_t sp_roll_d10, sp_pitch_d10;    // 內環目標角速度
     int16_t out_roll_d10, out_pitch_d10;  // 內環輸出 (us x10)
     uint16_t throttle, battery_mv;
+    int16_t gyro_yaw_d10, sp_yaw_d10, out_yaw_d10;
 };
 #define LOG_DIV 2                 // 迴圈 500 Hz，每 2 次記 1 筆 = 250 Hz，約可存 8 秒
 constexpr int LOG_SAMPLES = 2048;
