@@ -2,11 +2,17 @@
 
 ESP32-C3 四軸飛控、ESP32 地面站，以及以 React 和 Python 組成的桌面控制系統。支援搖桿操控、姿態與電池遙測、GPS 地圖與相機畫面。
 
-```text
-搖桿 → React → Socket.IO → Python 橋接
-                             ↕ USB 序列埠或 Wi-Fi WebSocket
-                        ESP32 地面站 ↔ ESP-NOW ↔ ESP32-C3 飛控
+```mermaid
+flowchart LR
+    Gamepad["搖桿"] --> Desktop["React 桌面控制頁"]
+    Desktop <-->|"Socket.IO／HTTP"| Bridge["Python 橋接"]
+    Bridge <-->|"USB 序列埠／Wi-Fi"| Ground["ESP32 地面站"]
+    Phone["手機控制與調參頁"] <-->|"Wi-Fi 熱點"| Ground
+    Ground <-->|"一般 ESP-NOW／LR"| Drone["ESP32-C3 飛控"]
+    Drone --> ESC["ESC 與四顆馬達"]
 ```
+
+[查看完整架構圖](docs/architecture.md)，包括解鎖時序、LR 切換、三軸 PID、飛行紀錄和告警。
 
 ## 快速開始
 
