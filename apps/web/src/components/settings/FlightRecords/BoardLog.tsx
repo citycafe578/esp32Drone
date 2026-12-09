@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { RateTune } from './RateTune'
 
 const header = 't_ms,roll_cd,pitch_cd,gyro_roll_d10,gyro_pitch_d10,sp_roll_d10,sp_pitch_d10,out_roll_d10,out_pitch_d10,throttle,battery_mv'
 const headerWithControlAge = `${header},control_age_ms`
@@ -149,6 +150,8 @@ export function BoardLog({ file }: { file: ReturnType<typeof parseBoardLog> & { 
         {file.yawRates && <option value="yaw">偏航 Yaw</option>}
       </select></label>
       <RateReport rates={rates} times={file.times} axis={axis[0].toUpperCase() + axis.slice(1)} />
+      <RateTune key={`${file.name}:${axis}`} axis={axis} times={file.times} rates={rates}
+        controlAges={file.controlAges} demo={/^simulated[-_]/i.test(file.name)} />
       {attitude && <Plot name="實際角度 (°)" {...timeline} series={[{ values: attitude.map(row => row[0]), color: measured }]} />}
       <Plot name="角速度 (°/s)：藍色實際、橘色目標" {...timeline} series={[
         { values: rates.map(row => row[0]), color: measured },

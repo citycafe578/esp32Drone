@@ -89,7 +89,7 @@ const FlightRecords: FC = () => {
           </button>
         ))}
       </div>
-      <div className="fr-detail">
+      <div className="fr-detail" role="region" aria-label="飛行紀錄詳細資料" tabIndex={0}>
         {csv ? <BoardLog file={csv} /> : selected ? (
           <>
             <Track flight={selected} />
